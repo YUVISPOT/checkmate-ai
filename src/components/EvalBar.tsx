@@ -1,0 +1,74 @@
+import React from 'react';
+import { evalToWinPercent, formatEval } from '../chess/classification';
+import type { PieceColor } from '../chess/types';
+
+interface EvalBarProps {
+  scoreCpWhite: number;
+  mateInWhite: number | null;
+  orientation: PieceColor;
+  heightClass?: string;
+  isLive?: boolean;
+}
+
+export const EvalBar: React.FC<EvalBarProps> = ({
+  scoreCpWhite,
+  mateInWhite,
+  orientation,
+  heightClass = 'h-full',
+  isLive = false,
+}) => {
+  const whitePct = evalToWinPercent(scoreCpWhite, mateInWhite);
+  const label = formatEval(scoreCpWhite, mateInWhite);
+  const whiteAdvantage = mateInWhite !== null ? mateInWhite > 0 : scoreCpWhite >= 0;
+
+  // When orientation is 'w', White is at bottom. When 'b', White is at top.
+  const whiteHeight = `${Math.max(4, Math.min(96, whitePct))}%`;
+
+  return (
+    <div
+      className={`relative flex w-8 shrink-0 flex-col overflow-hidden rounded border border-[#272f36] bg-[#1a1f24] select-none ${heightClass}`}
+      aria-label={`Engine evaluation ${label}`}
+      title={`Evaluation: ${label}`}
+    >
+      {orientation === 'w' ? (
+        <>
+          <div className="flex-1 bg-[#1e2329] transition-all duration-300 ease-out" />
+          <div
+            className="w-full bg-[#eef2f6] transition-all duration-300 ease-out"
+            style={{ height: whiteHeight }}
+          />
+        </>
+      ) : (
+        <>
+          <div
+            className="w-full bg-[#eef2f6] transition-all duration-300 ease-out"
+            style={{ height: whiteHeight }}
+          />
+          <div className="flex-1 bg-[#1e2329] transition-all duration-300 ease-out" />
+        </>
+      )}
+
+      {/* Center 0.0 tick */}
+      <div
+        className={`pointer-events-none absolute top-1/2 right-0 left-0 h-px ${
+          isLive ? 'bg-emerald-400/80' : 'bg-emerald-500/40'
+        }`}
+      />
+
+      {/* Evaluation readout */}
+      <span
+        className={`pointer-events-none absolute right-0 left-0 text-center font-mono text-[10px] font-bold tracking-tight tabular-nums ${
+          whiteAdvantage
+            ? orientation === 'w'
+              ? 'bottom-1.5 text-[#11161b]'
+              : 'top-1.5 text-[#11161b]'
+            : orientation === 'w'
+              ? 'top-1.5 text-[#eef2f6]'
+              : 'bottom-1.5 text-[#eef2f6]'
+        }`}
+      >
+        {label}
+      </span>
+    </div>
+  );
+};
