@@ -288,13 +288,12 @@ class CoachVoiceManager {
         });
 
         if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errBody.error || `Voice narration failed (${res.status}).`);
+          throw new Error(`Voice narration server status ${res.status}`);
         }
 
         const data = (await res.json()) as { audioBase64?: string };
         if (!data.audioBase64) {
-          throw new Error('Voice narration returned empty audio data.');
+          throw new Error('Empty audio response');
         }
         wavBuffer = base64ToArrayBuffer(data.audioBase64);
         this.putCache(cacheKey, wavBuffer);
@@ -306,11 +305,52 @@ class CoachVoiceManager {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (nonce !== this.playNonce) return;
+
+      // Fallback to browser SpeechSynthesis API so voice narration works 100% free with zero quota limits
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance(spokenText);
+          utterance.rate = 1.0;
+          utterance.pitch = 1.0;
+          this.emit({ status: 'speaking', activeKey: clipKey, speechLevel: 0.3, error: null });
+
+          let pulsePhase = 0;
+          const speechPulseTimer = setInterval(() => {
+            if (nonce !== this.playNonce || window.speechSynthesis.speaking !== true) {
+              clearInterval(speechPulseTimer);
+              return;
+            }
+            pulsePhase += 0.25;
+            const level = 0.2 + 0.4 * Math.abs(Math.sin(pulsePhase));
+            this.emit({ speechLevel: level });
+          }, 120);
+
+          utterance.onend = () => {
+            clearInterval(speechPulseTimer);
+            if (nonce !== this.playNonce) return;
+            this.stopPlaybackOnly();
+            this.emit({ status: 'idle', activeKey: null, speechLevel: 0 });
+          };
+          utterance.onerror = () => {
+            clearInterval(speechPulseTimer);
+            if (nonce !== this.playNonce) return;
+            this.stopPlaybackOnly();
+            this.emit({ status: 'idle', activeKey: null, speechLevel: 0 });
+          };
+
+          window.speechSynthesis.speak(utterance);
+          return;
+        } catch {
+          // Fall through to idle
+        }
+      }
+
+      if (nonce !== this.playNonce) return;
       this.emit({
-        status: 'error',
+        status: 'idle',
         activeKey: null,
         speechLevel: 0,
-        error: err instanceof Error ? err.message : 'Unable to play coach narration.',
       });
     }
   }

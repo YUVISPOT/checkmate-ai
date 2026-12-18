@@ -17,12 +17,30 @@ export function cpToWinPercent(cp: number): number {
 }
 
 /**
- * Converts Stockfish scoreCp + mateIn (already from mover's perspective)
- * into Win Probability [0, 100].
+ * Converts Stockfish WDL permille [win, draw, loss] (already oriented to the player)
+ * into expected score [0, 100] = (W + 0.5 * D) / total * 100.
  */
-export function evalToWinPercent(scoreCpMover: number, mateInMover: number | null): number {
+export function wdlToWinPercent(wdl: [number, number, number]): number {
+  const total = wdl[0] + wdl[1] + wdl[2];
+  if (total <= 0) return 50;
+  const pct = ((wdl[0] + 0.5 * wdl[1]) / total) * 100;
+  return Math.max(0, Math.min(100, Number(pct.toFixed(2))));
+}
+
+/**
+ * Converts Stockfish scoreCp + mateIn + optional WDL (from mover's perspective)
+ * into Win Probability [0, 100]. Prefers actual Stockfish WDL when available.
+ */
+export function evalToWinPercent(
+  scoreCpMover: number,
+  mateInMover: number | null,
+  wdlMover?: [number, number, number]
+): number {
   if (mateInMover !== null) {
     return mateInMover > 0 ? 100 : 0;
+  }
+  if (wdlMover && wdlMover[0] + wdlMover[1] + wdlMover[2] > 0) {
+    return wdlToWinPercent(wdlMover);
   }
   return cpToWinPercent(scoreCpMover);
 }
@@ -45,8 +63,12 @@ export interface ClassificationInput {
   cpAfterMover: number;
   mateInBeforeMover: number | null;
   mateInAfterMover: number | null;
+  wdlBeforeMover?: [number, number, number];
+  wdlAfterMover?: [number, number, number];
   secondBestCpMover: number | null;
+  secondBestWdlMover?: [number, number, number];
   materialSacrificed: boolean;
+  isCheckmate?: boolean;
   thresholds: ClassificationThresholds;
 }
 
@@ -68,20 +90,32 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     cpAfterMover,
     mateInBeforeMover,
     mateInAfterMover,
+    wdlBeforeMover,
+    wdlAfterMover,
     secondBestCpMover,
+    secondBestWdlMover,
     materialSacrificed,
+    isCheckmate = false,
     thresholds,
   } = input;
 
-  const winPctBefore = evalToWinPercent(cpBeforeMover, mateInBeforeMover);
-  const winPctAfter = evalToWinPercent(cpAfterMover, mateInAfterMover);
-  const winPctLoss = Math.max(0, winPctBefore - winPctAfter);
+  const winPctBefore = evalToWinPercent(cpBeforeMover, mateInBeforeMover, wdlBeforeMover);
+  const winPctAfter = isCheckmate
+    ? 100
+    : evalToWinPercent(cpAfterMover, mateInAfterMover, wdlAfterMover);
+  const winPctLoss = isCheckmate ? 0 : Math.max(0, Number((winPctBefore - winPctAfter).toFixed(2)));
 
   const clampedBefore =
     mateInBeforeMover !== null ? (mateInBeforeMover > 0 ? 1000 : -1000) : Math.max(-1000, Math.min(1000, cpBeforeMover));
   const clampedAfter =
-    mateInAfterMover !== null ? (mateInAfterMover > 0 ? 1000 : -1000) : Math.max(-1000, Math.min(1000, cpAfterMover));
-  const cpLoss = Math.max(0, clampedBefore - clampedAfter);
+    isCheckmate
+      ? 1000
+      : mateInAfterMover !== null
+        ? mateInAfterMover > 0
+          ? 1000
+          : -1000
+        : Math.max(-1000, Math.min(1000, cpAfterMover));
+  const cpLoss = isCheckmate ? 0 : Math.max(0, clampedBefore - clampedAfter);
 
   if (isBook) {
     return {
@@ -94,12 +128,34 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  const isBest = playedUci === bestMoveUci;
+  // Delivering checkmate on the board is always top quality
+  if (isCheckmate) {
+    return {
+      classification: materialSacrificed ? 'Brilliant' : 'Best',
+      cpLoss: 0,
+      winPctBefore,
+      winPctAfter: 100,
+      winPctLoss: 0,
+      accuracy: 100,
+    };
+  }
+
+  const isBest = Boolean(bestMoveUci) && playedUci === bestMoveUci;
   const accuracy = isBest ? 100 : winLossToAccuracy(winPctLoss);
 
-  // Check Missed Win: had clear winning edge (>= 78% win prob or mate) and dropped substantially without winning
+  // Position remains overwhelmingly winning even if a faster forced mate wasn't taken
+  const overwhelminglyWinningAfter =
+    (mateInAfterMover !== null && mateInAfterMover > 0) ||
+    cpAfterMover >= 550 ||
+    winPctAfter >= 90;
+
+  // Check Missed Win: had clear winning edge (>= 78% win prob or mate) and dropped out of a winning position
   const hadClearWin = winPctBefore >= 78 || (mateInBeforeMover !== null && mateInBeforeMover > 0);
-  const stillWinning = winPctAfter >= 85 || (mateInAfterMover !== null && mateInAfterMover > 0);
+  const stillWinning =
+    winPctAfter >= 85 ||
+    cpAfterMover >= 500 ||
+    (mateInAfterMover !== null && mateInAfterMover > 0);
+
   if (!isBest && hadClearWin && !stillWinning && winPctLoss >= 14) {
     return {
       classification: 'Missed Win',
@@ -111,8 +167,12 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  // Objective threshold checks for errors (requires meaningful win-probability drop as well as CP loss)
-  if (!isBest && (winPctLoss >= 18 || (cpLoss >= thresholds.blunderCp && winPctLoss >= 7))) {
+  // Objective threshold checks for errors (guarded against false-flagging moves that stay +5.5 or better)
+  if (
+    !isBest &&
+    !overwhelminglyWinningAfter &&
+    (winPctLoss >= 18 || (cpLoss >= thresholds.blunderCp && winPctLoss >= 7))
+  ) {
     return {
       classification: 'Blunder',
       cpLoss,
@@ -123,7 +183,11 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  if (!isBest && (winPctLoss >= 9 || (cpLoss >= thresholds.mistakeCp && winPctLoss >= 4))) {
+  if (
+    !isBest &&
+    !overwhelminglyWinningAfter &&
+    (winPctLoss >= 9 || (cpLoss >= thresholds.mistakeCp && winPctLoss >= 4))
+  ) {
     return {
       classification: 'Mistake',
       cpLoss,
@@ -134,7 +198,12 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  if (!isBest && (winPctLoss >= 4.5 || (cpLoss >= thresholds.inaccuracyCp && winPctLoss >= 2.2))) {
+  if (
+    !isBest &&
+    !(mateInAfterMover !== null && mateInAfterMover > 0) &&
+    cpAfterMover < 750 &&
+    (winPctLoss >= 4.5 || (cpLoss >= thresholds.inaccuracyCp && winPctLoss >= 2.2))
+  ) {
     return {
       classification: 'Inaccuracy',
       cpLoss,
@@ -145,12 +214,14 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  // Objective Brilliant check: sacrifices material, maintains/improves non-losing position, and is top move (cpLoss <= 15)
+  // Objective Brilliant check: sacrifices material, maintains/improves non-losing position, and is near-best (cpLoss <= 15)
+  const nonLosingAfter =
+    (mateInAfterMover !== null && mateInAfterMover > 0) || cpAfterMover >= -30;
   if (
     materialSacrificed &&
     cpLoss <= 15 &&
-    cpAfterMover >= -30 &&
-    winPctBefore < 92 // Not already an overwhelming +10 blowout
+    nonLosingAfter &&
+    winPctBefore < 92 // Not already an overwhelming blowout
   ) {
     return {
       classification: 'Brilliant',
@@ -162,12 +233,14 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  // Objective Great Move check: played the best move and the 2nd best engine option was significantly worse (>= 12% win prob gap or >= 110cp)
+  // Objective Great Move check: played best move and 2nd best option was significantly worse (>= 12% win prob gap or >= 110cp),
+  // including crucial defensive saves (winPctBefore >= 8).
   if (isBest && secondBestCpMover !== null) {
-    const secondWinPct = cpToWinPercent(secondBestCpMover);
+    const secondMate = secondBestCpMover >= 9000 ? 1 : secondBestCpMover <= -9000 ? -1 : null;
+    const secondWinPct = evalToWinPercent(secondBestCpMover, secondMate, secondBestWdlMover);
     const gapWinPct = winPctAfter - secondWinPct;
-    const gapCp = cpAfterMover - secondBestCpMover;
-    if ((gapWinPct >= 12 || gapCp >= 110) && winPctBefore >= 20 && winPctBefore <= 88) {
+    const gapCp = clampedAfter - Math.max(-1000, Math.min(1000, secondBestCpMover));
+    if ((gapWinPct >= 12 || gapCp >= 110) && winPctBefore >= 8 && winPctBefore <= 90) {
       return {
         classification: 'Great',
         cpLoss: 0,
@@ -179,7 +252,7 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     }
   }
 
-  if (isBest || cpLoss <= 10) {
+  if (isBest || (cpLoss <= 10 && winPctLoss <= 1)) {
     return {
       classification: 'Best',
       cpLoss: isBest ? 0 : cpLoss,
@@ -190,7 +263,7 @@ export function classifyMove(input: ClassificationInput): ClassificationResult {
     };
   }
 
-  if (cpLoss <= 25 && winPctLoss <= 2) {
+  if (cpLoss <= 25 && winPctLoss <= 2.5) {
     return {
       classification: 'Excellent',
       cpLoss,

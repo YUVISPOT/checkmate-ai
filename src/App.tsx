@@ -12,8 +12,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { parsePgnGame, SAMPLE_PGNS } from './chess/pgn';
+import { computeGameFingerprint, parsePgnGame, SAMPLE_PGNS } from './chess/pgn';
 import type { AnalysisSettings, ChessPuzzle, GameRecord, TrainingPlan } from './chess/types';
+import { stockfishService } from './engine/stockfishService';
 import { AiCoachPage } from './pages/AiCoachPage';
 import { AnalyzeGamePage } from './pages/AnalyzeGamePage';
 import { DashboardPage, type NavSection } from './pages/DashboardPage';
@@ -31,6 +32,7 @@ import {
   getSettings,
   getTrainingPlan,
   saveGame,
+  saveGamesBatch,
   savePuzzles,
   saveSettings,
   saveTrainingPlan,
@@ -59,6 +61,7 @@ export default function App() {
   const [settings, setSettings] = useState<AnalysisSettings>(DEFAULT_SETTINGS);
   const [trainingPlan, setTrainingPlan] = useState<TrainingPlan | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [reviewRequestToken, setReviewRequestToken] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -73,6 +76,11 @@ export default function App() {
       setGames(loadedGames);
       setPuzzles(loadedPuzzles);
       setSettings(loadedSettings);
+      stockfishService.configure({
+        threads: loadedSettings.threads,
+        hashMb: loadedSettings.hashSizeMb ?? 32,
+      });
+      void stockfishService.warmup();
       setTrainingPlan(loadedPlan);
       if (loadedGames.length > 0) {
         setActiveGameId(loadedGames[0].id);
@@ -93,24 +101,55 @@ export default function App() {
   };
 
   const handleImportGame = async (game: GameRecord, openImmediately = true) => {
+    const fp = computeGameFingerprint(game);
+    const existing = games.find((g) => g.id === game.id || computeGameFingerprint(g) === fp);
+    if (existing) {
+      setActiveGameId(existing.id);
+      if (openImmediately) {
+        setReviewRequestToken((t) => t + 1);
+        setSection('analyze');
+      }
+      return;
+    }
     await saveGame(game);
     setGames((prev) => [game, ...prev.filter((g) => g.id !== game.id)]);
     setActiveGameId(game.id);
     if (openImmediately) {
+      setReviewRequestToken((t) => t + 1);
       setSection('analyze');
     }
   };
 
-  const handleImportBatch = async (batch: GameRecord[]) => {
+  const handleImportBatch = async (
+    batch: GameRecord[],
+    options?: { stayOnPage?: boolean }
+  ): Promise<{ added: number; skipped: number }> => {
+    const seenFingerprints = new Set(games.map((g) => computeGameFingerprint(g)));
+    const seenIds = new Set(games.map((g) => g.id));
+    const unique: GameRecord[] = [];
+    let skipped = 0;
+
     for (const g of batch) {
-      await saveGame(g);
+      const fp = computeGameFingerprint(g);
+      if (seenIds.has(g.id) || seenFingerprints.has(fp)) {
+        skipped++;
+        continue;
+      }
+      seenIds.add(g.id);
+      seenFingerprints.add(fp);
+      unique.push(g);
     }
-    setGames((prev) => {
-      const ids = new Set(batch.map((b) => b.id));
-      return [...batch, ...prev.filter((p) => !ids.has(p.id))];
-    });
-    if (batch[0]) setActiveGameId(batch[0].id);
-    setSection('history');
+
+    if (unique.length > 0) {
+      await saveGamesBatch(unique);
+      setGames((prev) => [...unique, ...prev]);
+      setActiveGameId(unique[0].id);
+    }
+
+    if (!options?.stayOnPage && unique.length > 0) {
+      setSection('history');
+    }
+    return { added: unique.length, skipped };
   };
 
   const handleGameUpdated = async (updatedGame: GameRecord, extractedPuzzles: ChessPuzzle[]) => {
@@ -138,6 +177,7 @@ export default function App() {
 
   const handleOpenGame = (id: string) => {
     setActiveGameId(id);
+    setReviewRequestToken((t) => t + 1);
     setSection('analyze');
   };
 
@@ -313,6 +353,7 @@ export default function App() {
                   game={activeGame}
                   games={games}
                   settings={settings}
+                  reviewRequestToken={reviewRequestToken}
                   onGameUpdated={handleGameUpdated}
                   onSelectGame={handleOpenGame}
                   onLoadSampleGame={handleLoadQuickSample}
@@ -324,6 +365,7 @@ export default function App() {
               {section === 'import' && (
                 <ImportGamesPage
                   settings={settings}
+                  existingGames={games}
                   onImportGame={handleImportGame}
                   onImportBatch={handleImportBatch}
                 />

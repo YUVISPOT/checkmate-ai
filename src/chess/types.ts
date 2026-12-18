@@ -26,6 +26,14 @@ export interface EngineLine {
   pvSan: string[];
 }
 
+export interface EngineConfigSnapshot {
+  flavor: string;
+  threads: number;
+  hashMb: number;
+  simd: boolean;
+  wdlEnabled: boolean;
+}
+
 export interface EngineEvaluation {
   fen: string;
   depth: number;
@@ -39,6 +47,8 @@ export interface EngineEvaluation {
   lines: EngineLine[];
   engineName: string;
   timestamp: number;
+  configUsed?: EngineConfigSnapshot;
+  timedOut?: boolean;
 }
 
 export type TacticalMotifType =
@@ -88,9 +98,12 @@ export interface AnalyzedMove {
   winPctBefore: number; // 0-100 from mover's perspective
   winPctAfter: number;  // 0-100 from mover's perspective
   winPctLoss: number;
+  wdlBefore?: [number, number, number]; // [win, draw, loss] permille from mover's perspective
+  wdlAfter?: [number, number, number];  // [win, draw, loss] permille from mover's perspective
   accuracy: number;     // 0-100
   classification: MoveClassification;
   isBook: boolean;
+  isSacrifice?: boolean;
   isCapture: boolean;
   isCheck: boolean;
   isCheckmate: boolean;
@@ -127,6 +140,7 @@ export interface GameHeaders {
   opening?: string;
   url?: string;
   variant?: string;
+  startFen?: string;
 }
 
 export type GameSource = 'pgn' | 'upload' | 'chesscom' | 'lichess' | 'sample' | 'coach';
@@ -157,6 +171,7 @@ export interface GameRecord {
     depth: number;
     multiPV: number;
     engineName: string;
+    engineConfig?: EngineConfigSnapshot;
     whiteAccuracy: number;
     blackAccuracy: number;
     whiteAcpl: number;
@@ -178,6 +193,12 @@ export type PuzzleTheme =
   | 'Defensive Resource'
   | 'Fork & Double Attack';
 
+export interface PuzzleAttemptRecord {
+  timestamp: number;
+  solved: boolean;
+  solveTimeMs: number;
+}
+
 export interface ChessPuzzle {
   id: string;
   gameId: string;
@@ -188,6 +209,10 @@ export interface ChessPuzzle {
   opponentLastMove?: { from: string; to: string; san: string };
   solutionUci: string[]; // Alternating player move, opponent response, player move...
   solutionSan: string[];
+  /** Alternative winning first moves (UCI) verified by Stockfish */
+  acceptedMovesUci?: string[];
+  /** Optional Stockfish re-verification depth */
+  verifiedDepth?: number;
   theme: PuzzleTheme;
   evalGainCp: number;
   mateIn: number | null;
@@ -195,6 +220,17 @@ export interface ChessPuzzle {
   hints: string[];
   status: 'unsolved' | 'solved' | 'failed';
   attempts: number;
+  solvedCount?: number;
+  failedCount?: number;
+  totalSolveTimeMs?: number;
+  bestSolveTimeMs?: number;
+  lastSolveTimeMs?: number;
+  solveHistory?: PuzzleAttemptRecord[];
+  /** Spaced repetition (SM-2) fields */
+  easeFactor?: number;
+  intervalDays?: number;
+  repetitions?: number;
+  nextReviewAt?: number;
   createdAt: number;
   lastPracticedAt?: number;
   isStarter?: boolean;
@@ -213,6 +249,8 @@ export interface AnalysisSettings {
   defaultDepth: number; // 18 default, 22, 25, 28
   multiPV: number;      // 1-4 (default 3)
   threads: number;
+  hashSizeMb?: number;
+  adaptiveDepth?: boolean;
   thresholds: ClassificationThresholds;
   boardTheme: BoardThemeId;
   pieceStyle: PieceStyleId;
@@ -228,12 +266,28 @@ export interface AnalysisSettings {
 
 export type CoachLevel = 'beginner' | 'intermediate' | 'advanced';
 
+export interface CoachCandidateComparison {
+  moveSan: string;
+  evalLabel: string;
+  summary: string;
+}
+
+export interface CoachValidatedVariation {
+  label: string;
+  movesSan: string[];
+  movesUci: string[];
+}
+
 export interface CoachExplanationResponse {
   headline: string;
   explanation: string;
   tacticalIdea: string;
+  opponentThreats?: string;
+  positionalPlan?: string;
+  candidateComparisons?: CoachCandidateComparison[];
   suggestedFocus: string;
   validatedMoves: string[];
+  validatedVariations?: CoachValidatedVariation[];
   source: 'gemini' | 'engine-fallback';
   warning?: string;
 }

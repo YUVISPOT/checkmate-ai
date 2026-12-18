@@ -2,7 +2,12 @@ import { Chess } from 'chess.js';
 import { classifyMove, evalToWinPercent } from '../chess/classification';
 import { detectOpening } from '../chess/openings';
 import { extractPuzzlesFromGame } from '../chess/puzzles';
-import { calculateMaterialBalance, detectTacticalMotifs, determineGamePhase } from '../chess/tactics';
+import {
+  calculateMaterialBalance,
+  detectMaterialSacrifice,
+  detectTacticalMotifs,
+  determineGamePhase,
+} from '../chess/tactics';
 import type {
   AnalysisSettings,
   AnalyzedMove,
@@ -12,7 +17,8 @@ import type {
   GameRecord,
   MoveClassification,
 } from '../chess/types';
-import { stockfishService } from './stockfishService';
+import { getEffectiveDepth, stockfishService, type BatchPositionItem } from './stockfishService';
+import { normalizeWdlForColor } from './uciParser';
 
 export interface GameAnalysisProgress {
   completedPositions: number;
@@ -50,6 +56,16 @@ function emptyCounts(): Record<MoveClassification, number> {
   };
 }
 
+function getAdaptiveMovetimeMs(depth: number, adaptive: boolean): number | undefined {
+  if (!adaptive) return undefined;
+  if (depth <= 10) return 150;
+  if (depth <= 12) return 260;
+  if (depth <= 14) return 420;
+  if (depth <= 16) return 620;
+  if (depth <= 18) return 900;
+  return 1250;
+}
+
 export async function analyzeFullGame(params: {
   game: GameRecord;
   settings: AnalysisSettings;
@@ -58,16 +74,47 @@ export async function analyzeFullGame(params: {
   onProgress?: (progress: GameAnalysisProgress) => void;
 }): Promise<{ analyzedGame: GameRecord; extractedPuzzles: ChessPuzzle[] }> {
   const { game, settings, depthOverride, signal, onProgress } = params;
-  const depth = depthOverride ?? settings.defaultDepth;
-  const multiPV = settings.multiPV;
+  const requestedDepth = depthOverride ?? settings.defaultDepth;
+  const adaptive = settings.adaptiveDepth ?? true;
+  const depth = getEffectiveDepth(requestedDepth, adaptive);
+  const multiPV = Math.min(Math.max(1, settings.multiPV), 2);
+  const movetimeMs = getAdaptiveMovetimeMs(depth, adaptive);
+
+  stockfishService.configure({
+    threads: settings.threads,
+    hashMb: settings.hashSizeMb ?? 32,
+  });
 
   const sanList = game.moves.map((m) => m.san);
-  const opening = detectOpening(sanList, game.headers.eco, game.headers.opening);
+  const hasCustomStart = Boolean(game.headers.startFen);
+  const opening = hasCustomStart
+    ? {
+        eco: game.headers.eco || '---',
+        name: game.headers.opening || 'Custom Starting Position',
+        bookPly: 0,
+        departurePly: 1,
+        firstInaccuracyPly: null,
+        alternatives: [],
+      }
+    : detectOpening(sanList, game.headers.eco, game.headers.opening);
 
-  // Evaluate unique positions sequentially: startpos + after each move (total = moves.length + 1)
-  const fens: string[] = [new Chess().fen(), ...game.moves.map((m) => m.fenAfter)];
-  const evals: EngineEvaluation[] = [];
+  // Evaluate unique positions in parallel across the Stockfish worker pool
+  const initialFen = game.headers.startFen || game.moves[0]?.fenBefore || new Chess().fen();
+  const fens: string[] = [initialFen, ...game.moves.map((m) => m.fenAfter)];
   const totalPositions = fens.length;
+  const evals: Array<EngineEvaluation | undefined> = new Array(totalPositions);
+
+  const batchItems: BatchPositionItem[] = fens.map((fen, i) => {
+    const strictlyInBook = !hasCustomStart && opening.bookPly > 0 && i < opening.bookPly;
+    return {
+      fen,
+      depth: strictlyInBook ? Math.min(depth, 10) : depth,
+      multiPV: strictlyInBook ? 1 : multiPV,
+      movetimeMs: strictlyInBook ? 120 : movetimeMs,
+      skipTerminalCheck: i < totalPositions - 1,
+      useCache: true,
+    };
+  });
 
   const analyzedMoves: AnalyzedMove[] = [];
   const whiteCounts = emptyCounts();
@@ -80,175 +127,197 @@ export async function analyzeFullGame(params: {
   let blackCpLossSum = 0;
   let firstInaccuracyPly: number | null = null;
 
-  for (let i = 0; i < totalPositions; i++) {
-    if (signal?.aborted) {
-      throw new DOMException('Analysis cancelled', 'AbortError');
-    }
+  const processMoveAt = (moveIdx: number) => {
+    if (analyzedMoves[moveIdx]) return analyzedMoves[moveIdx];
+    const evalBefore = evals[moveIdx];
+    const evalAfter = evals[moveIdx + 1];
+    if (!evalBefore || !evalAfter) return undefined;
 
-    const evaluation = await stockfishService.analyzePosition({
-      fen: fens[i],
-      depth,
-      multiPV,
-      signal,
-      useCache: true,
-      onProgress: (partial) => {
-        const top = partial.lines[0];
-        onProgress?.({
-          completedPositions: i,
-          totalPositions,
-          currentPly: i,
-          currentDepth: partial.depth,
-          nodes: partial.nodes,
-          engineName: stockfishService.getStatus().engineName,
-          liveScoreCp: top?.scoreCp ?? undefined,
-          liveMateIn: top ? top.mateIn : undefined,
-          liveLines: partial.lines,
-          completedEvals: evals.length > 0 ? [...evals] : undefined,
-          latestAnalyzedMove: analyzedMoves[analyzedMoves.length - 1],
-          analyzedMovesSoFar: analyzedMoves.length > 0 ? [...analyzedMoves] : undefined,
-          liveCounts: {
-            white: { ...whiteCounts },
-            black: { ...blackCounts },
-          },
-          liveWhiteAccuracy:
-            whiteMoveCount > 0 ? Number((whiteAccSum / whiteMoveCount).toFixed(1)) : 100,
-          liveBlackAccuracy:
-            blackMoveCount > 0 ? Number((blackAccSum / blackMoveCount).toFixed(1)) : 100,
-        });
-      },
-    });
-    evals.push(evaluation);
+    const rawMove = game.moves[moveIdx];
+    const moverSign = rawMove.color === 'w' ? 1 : -1;
 
-    let latestMove: AnalyzedMove | undefined = analyzedMoves[analyzedMoves.length - 1];
+    const cpBeforeMover = evalBefore.scoreCp * moverSign;
+    const cpAfterMover = evalAfter.scoreCp * moverSign;
+    const mateInBeforeMover = evalBefore.mateIn !== null ? evalBefore.mateIn * moverSign : null;
+    const mateInAfterMover = evalAfter.mateIn !== null ? evalAfter.mateIn * moverSign : null;
 
-    if (i >= 1) {
-      const rawMove = game.moves[i - 1];
-      const evalBefore = evals[i - 1];
-      const evalAfter = evals[i];
-      const moverSign = rawMove.color === 'w' ? 1 : -1;
+    const wdlBeforeMover = normalizeWdlForColor(evalBefore.wdl, rawMove.color);
+    const wdlAfterMover = normalizeWdlForColor(evalAfter.wdl, rawMove.color);
 
-      const cpBeforeMover = evalBefore.scoreCp * moverSign;
-      const cpAfterMover = evalAfter.scoreCp * moverSign;
-      const mateInBeforeMover = evalBefore.mateIn !== null ? evalBefore.mateIn * moverSign : null;
-      const mateInAfterMover = evalAfter.mateIn !== null ? evalAfter.mateIn * moverSign : null;
+    const secondLine = evalBefore.lines[1];
+    const secondBestCpMover = secondLine
+      ? secondLine.mateIn !== null
+        ? secondLine.mateIn * moverSign > 0
+          ? 10000
+          : -10000
+        : (secondLine.scoreCp ?? 0) * moverSign
+      : null;
+    const secondBestWdlMover = normalizeWdlForColor(secondLine?.wdl, rawMove.color);
 
-      const secondLine = evalBefore.lines[1];
-      const secondBestCpMover = secondLine
-        ? (secondLine.mateIn !== null
-            ? secondLine.mateIn * moverSign > 0
-              ? 10000
-              : -10000
-            : (secondLine.scoreCp ?? 0) * moverSign)
-        : null;
+    const materialBefore = calculateMaterialBalance(rawMove.fenBefore);
+    const materialAfter = calculateMaterialBalance(rawMove.fenAfter);
 
-      const materialBefore = calculateMaterialBalance(rawMove.fenBefore);
-      const materialAfter = calculateMaterialBalance(rawMove.fenAfter);
-      const matSwing =
-        rawMove.color === 'w'
-          ? materialAfter.diff - materialBefore.diff
-          : materialBefore.diff - materialAfter.diff;
-      const materialSacrificed = matSwing <= -1;
+    const isBook = !hasCustomStart && rawMove.ply <= opening.bookPly;
 
-      const isBook = rawMove.ply <= opening.bookPly;
-      const classified = classifyMove({
-        isBook,
-        playedUci: rawMove.uci,
-        bestMoveUci: evalBefore.bestMoveUci,
-        cpBeforeMover,
-        cpAfterMover,
-        mateInBeforeMover,
-        mateInAfterMover,
-        secondBestCpMover,
-        materialSacrificed,
-        thresholds: settings.thresholds,
-      });
+    const provisionalWinBefore = evalToWinPercent(cpBeforeMover, mateInBeforeMover, wdlBeforeMover);
+    const provisionalWinAfter = rawMove.isCheckmate
+      ? 100
+      : evalToWinPercent(cpAfterMover, mateInAfterMover, wdlAfterMover);
+    const cpLossQuick = Math.max(
+      0,
+      (mateInBeforeMover !== null
+        ? mateInBeforeMover > 0
+          ? 1000
+          : -1000
+        : Math.max(-1000, Math.min(1000, cpBeforeMover))) -
+        (rawMove.isCheckmate
+          ? 1000
+          : mateInAfterMover !== null
+            ? mateInAfterMover > 0
+              ? 1000
+              : -1000
+            : Math.max(-1000, Math.min(1000, cpAfterMover)))
+    );
 
-      const phase = determineGamePhase(rawMove.fenBefore, rawMove.ply);
-      const tacticalMotifs = detectTacticalMotifs({
+    const materialSacrificed =
+      !isBook &&
+      provisionalWinBefore < 92 &&
+      provisionalWinAfter >= 45 &&
+      detectMaterialSacrifice({
         fenBefore: rawMove.fenBefore,
         fenAfter: rawMove.fenAfter,
         moverColor: rawMove.color,
-        playedSan: rawMove.san,
-        bestMoveSan: evalBefore.bestMoveSan,
         playedUci: rawMove.uci,
-        bestMoveUci: evalBefore.bestMoveUci,
-        scoreCpBeforeMover: cpBeforeMover,
-        scoreCpAfterMover: cpAfterMover,
-        mateInBefore: evalBefore.mateIn,
-        mateInAfter: evalAfter.mateIn,
+        cpAfterMover,
+        mateInAfterMover,
+        cpLoss: cpLossQuick,
       });
 
-      if (
-        firstInaccuracyPly === null &&
-        rawMove.ply <= 20 &&
-        (classified.classification === 'Inaccuracy' ||
-          classified.classification === 'Mistake' ||
-          classified.classification === 'Blunder')
-      ) {
-        firstInaccuracyPly = rawMove.ply;
-      }
+    const classified = classifyMove({
+      isBook,
+      playedUci: rawMove.uci,
+      bestMoveUci: evalBefore.bestMoveUci,
+      cpBeforeMover,
+      cpAfterMover,
+      mateInBeforeMover,
+      mateInAfterMover,
+      wdlBeforeMover,
+      wdlAfterMover,
+      secondBestCpMover,
+      secondBestWdlMover,
+      materialSacrificed,
+      isCheckmate: rawMove.isCheckmate,
+      thresholds: settings.thresholds,
+    });
 
-      const { shortExplanation, suggestedImprovement } = buildQuickMoveNotes({
-        classification: classified.classification,
-        san: rawMove.san,
-        bestSan: evalBefore.bestMoveSan,
-        cpLoss: classified.cpLoss,
-        motifs: tacticalMotifs,
-        phase,
-        bestLineSan: evalBefore.lines[0]?.pvSan.slice(0, 4).join(' ') || evalBefore.bestMoveSan,
-      });
+    const phase = determineGamePhase(rawMove.fenBefore, rawMove.ply);
+    const tacticalMotifs = detectTacticalMotifs({
+      fenBefore: rawMove.fenBefore,
+      fenAfter: rawMove.fenAfter,
+      moverColor: rawMove.color,
+      playedSan: rawMove.san,
+      bestMoveSan: evalBefore.bestMoveSan,
+      playedUci: rawMove.uci,
+      bestMoveUci: evalBefore.bestMoveUci,
+      scoreCpBeforeMover: cpBeforeMover,
+      scoreCpAfterMover: cpAfterMover,
+      mateInBefore: evalBefore.mateIn,
+      mateInAfter: evalAfter.mateIn,
+      isSacrifice: materialSacrificed,
+    });
 
-      const analyzedMove: AnalyzedMove = {
-        ...rawMove,
-        evalBefore,
-        evalAfter,
-        bestMoveUci: evalBefore.bestMoveUci,
-        bestMoveSan: evalBefore.bestMoveSan,
-        cpBefore: cpBeforeMover,
-        cpAfter: cpAfterMover,
-        cpLoss: classified.cpLoss,
-        winPctBefore: classified.winPctBefore,
-        winPctAfter: classified.winPctAfter,
-        winPctLoss: classified.winPctLoss,
-        accuracy: classified.accuracy,
-        classification: classified.classification,
-        isBook,
-        phase,
-        materialBefore,
-        materialAfter,
-        tacticalMotifs,
-        shortExplanation,
-        suggestedImprovement,
-      };
-
-      analyzedMoves.push(analyzedMove);
-      latestMove = analyzedMove;
-
-      if (rawMove.color === 'w') {
-        whiteCounts[classified.classification]++;
-        whiteAccSum += classified.accuracy;
-        whiteCpLossSum += Math.min(1000, classified.cpLoss);
-        whiteMoveCount++;
-      } else {
-        blackCounts[classified.classification]++;
-        blackAccSum += classified.accuracy;
-        blackCpLossSum += Math.min(1000, classified.cpLoss);
-        blackMoveCount++;
-      }
+    if (
+      firstInaccuracyPly === null &&
+      rawMove.ply <= 20 &&
+      (classified.classification === 'Inaccuracy' ||
+        classified.classification === 'Mistake' ||
+        classified.classification === 'Blunder')
+    ) {
+      firstInaccuracyPly = rawMove.ply;
     }
 
-    onProgress?.({
-      completedPositions: i + 1,
+    const { shortExplanation, suggestedImprovement } = buildQuickMoveNotes({
+      classification: classified.classification,
+      san: rawMove.san,
+      bestSan: evalBefore.bestMoveSan,
+      cpLoss: classified.cpLoss,
+      motifs: tacticalMotifs,
+      phase,
+      bestLineSan: evalBefore.lines[0]?.pvSan.slice(0, 4).join(' ') || evalBefore.bestMoveSan,
+    });
+
+    const analyzedMove: AnalyzedMove = {
+      ...rawMove,
+      evalBefore,
+      evalAfter,
+      bestMoveUci: evalBefore.bestMoveUci,
+      bestMoveSan: evalBefore.bestMoveSan,
+      cpBefore: cpBeforeMover,
+      cpAfter: cpAfterMover,
+      cpLoss: classified.cpLoss,
+      winPctBefore: classified.winPctBefore,
+      winPctAfter: classified.winPctAfter,
+      winPctLoss: classified.winPctLoss,
+      wdlBefore: wdlBeforeMover,
+      wdlAfter: wdlAfterMover,
+      accuracy: classified.accuracy,
+      classification: classified.classification,
+      isBook,
+      isSacrifice: materialSacrificed,
+      phase,
+      materialBefore,
+      materialAfter,
+      tacticalMotifs,
+      shortExplanation,
+      suggestedImprovement,
+    };
+
+    analyzedMoves[moveIdx] = analyzedMove;
+
+    if (rawMove.color === 'w') {
+      whiteCounts[classified.classification]++;
+      whiteAccSum += classified.accuracy;
+      whiteCpLossSum += Math.min(1000, classified.cpLoss);
+      whiteMoveCount++;
+    } else {
+      blackCounts[classified.classification]++;
+      blackAccSum += classified.accuracy;
+      blackCpLossSum += Math.min(1000, classified.cpLoss);
+      blackMoveCount++;
+    }
+
+    return analyzedMove;
+  };
+
+  let completedCount = 0;
+  let nextPrefixMoveIdx = 0;
+  let lastProgressAt = 0;
+
+  const emitProgress = (latestEval: EngineEvaluation, currentIdx: number, force = false) => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastProgressAt < 85 && completedCount < totalPositions) return;
+    lastProgressAt = now;
+
+    const contiguousEvals: EngineEvaluation[] = [];
+    for (let k = 0; k < totalPositions; k++) {
+      const ev = evals[k];
+      if (!ev) break;
+      contiguousEvals.push(ev);
+    }
+
+    onProgress({
+      completedPositions: completedCount,
       totalPositions,
-      currentPly: i,
-      currentDepth: evaluation.depth,
-      nodes: evaluation.nodes,
-      engineName: evaluation.engineName,
-      liveScoreCp: evaluation.scoreCp,
-      liveMateIn: evaluation.mateIn,
-      liveLines: evaluation.lines,
-      completedEvals: [...evals],
-      latestAnalyzedMove: latestMove,
+      currentPly: currentIdx,
+      currentDepth: latestEval.depth,
+      nodes: latestEval.nodes,
+      engineName: latestEval.engineName,
+      liveScoreCp: latestEval.scoreCp,
+      liveMateIn: latestEval.mateIn,
+      liveLines: latestEval.lines,
+      completedEvals: contiguousEvals.length > 1 ? contiguousEvals : undefined,
+      latestAnalyzedMove: analyzedMoves[analyzedMoves.length - 1],
       analyzedMovesSoFar: analyzedMoves.length > 0 ? [...analyzedMoves] : undefined,
       liveCounts: {
         white: { ...whiteCounts },
@@ -259,6 +328,34 @@ export async function analyzeFullGame(params: {
       liveBlackAccuracy:
         blackMoveCount > 0 ? Number((blackAccSum / blackMoveCount).toFixed(1)) : 100,
     });
+  };
+
+  const allEvals = await stockfishService.analyzePositionsBatch(batchItems, {
+    signal,
+    onItemComplete: (idx, evaluation) => {
+      evals[idx] = evaluation;
+      completedCount++;
+
+      let advanced = false;
+      while (
+        nextPrefixMoveIdx < game.moves.length &&
+        evals[nextPrefixMoveIdx] &&
+        evals[nextPrefixMoveIdx + 1]
+      ) {
+        processMoveAt(nextPrefixMoveIdx);
+        nextPrefixMoveIdx++;
+        advanced = true;
+      }
+
+      emitProgress(evaluation, idx, advanced || completedCount === totalPositions);
+    },
+  });
+
+  for (let i = 0; i < totalPositions; i++) {
+    evals[i] = allEvals[i];
+  }
+  for (let m = 0; m < game.moves.length; m++) {
+    processMoveAt(m);
   }
 
   const whiteAccuracy =
@@ -268,13 +365,16 @@ export async function analyzeFullGame(params: {
   const whiteAcpl = whiteMoveCount > 0 ? Math.round(whiteCpLossSum / whiteMoveCount) : 0;
   const blackAcpl = blackMoveCount > 0 ? Math.round(blackCpLossSum / blackMoveCount) : 0;
 
+  const statusSnapshot = stockfishService.getStatus();
+
   const analyzedGame: GameRecord = {
     ...game,
     analyzedAt: Date.now(),
     analysis: {
       depth,
       multiPV,
-      engineName: evals[0]?.engineName || 'Stockfish 19 WASM',
+      engineName: allEvals[0]?.engineName || statusSnapshot.engineName,
+      engineConfig: allEvals[0]?.configUsed || statusSnapshot.config,
       whiteAccuracy,
       blackAccuracy,
       whiteAcpl,
@@ -361,6 +461,10 @@ function buildQuickMoveNotes(params: {
   }
 }
 
-export function getEvalBarPercent(scoreCpWhite: number, mateInWhite: number | null): number {
-  return evalToWinPercent(scoreCpWhite, mateInWhite);
+export function getEvalBarPercent(
+  scoreCpWhite: number,
+  mateInWhite: number | null,
+  wdlWhite?: [number, number, number]
+): number {
+  return evalToWinPercent(scoreCpWhite, mateInWhite, wdlWhite);
 }

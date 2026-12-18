@@ -281,7 +281,7 @@ export function buildEvalChartSeries(moves: AnalyzedMove[]): EvalChartPoint[] {
           ? 10
           : -10
         : Math.max(-10, Math.min(10, m.evalAfter.scoreCp / 100));
-    const whiteWinPct = evalToWinPercent(m.evalAfter.scoreCp, m.evalAfter.mateIn);
+    const whiteWinPct = evalToWinPercent(m.evalAfter.scoreCp, m.evalAfter.mateIn, m.evalAfter.wdl);
     return {
       ply: m.ply,
       label: `${m.moveNumber}${m.color === 'w' ? '.' : '...'} ${m.san}`,
@@ -306,7 +306,7 @@ export function buildLiveEvalChartSeries(
           ? 10
           : -10
         : Math.max(-10, Math.min(10, ev.scoreCp / 100));
-    const whiteWinPct = evalToWinPercent(ev.scoreCp, ev.mateIn);
+    const whiteWinPct = evalToWinPercent(ev.scoreCp, ev.mateIn, ev.wdl);
     return {
       ply: m ? m.ply : idx + 1,
       label: m ? `${m.moveNumber}${m.color === 'w' ? '.' : '...'} ${m.san}` : `Ply ${idx + 1}`,

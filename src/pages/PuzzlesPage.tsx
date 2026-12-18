@@ -1,9 +1,25 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type PieceSymbol, type Square } from 'chess.js';
-import { CheckCircle2, HelpCircle, RotateCcw, Sparkles, XCircle } from 'lucide-react';
-import { validatePuzzleMove } from '../chess/puzzles';
+import {
+  CheckCircle2,
+  Clock,
+  HelpCircle,
+  Loader2,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import {
+  computePuzzleAnalytics,
+  isPuzzleDue,
+  recordPuzzleAttempt,
+  validatePuzzleMove,
+  verifyPuzzleWithStockfish,
+} from '../chess/puzzles';
 import type { AnalysisSettings, ChessPuzzle } from '../chess/types';
 import { Chessboard, type BoardArrow } from '../components/Chessboard';
+import { stockfishService } from '../engine/stockfishService';
 import { playChessSound } from '../utils/sound';
 
 interface PuzzlesPageProps {
@@ -24,6 +40,7 @@ const STARTER_PRACTICE_PUZZLES: ChessPuzzle[] = [
     playerColor: 'w',
     solutionUci: ['f3f7'],
     solutionSan: ['Qxf7#'],
+    acceptedMovesUci: ['f3f7'],
     theme: 'Missed Checkmate',
     evalGainCp: 1000,
     mateIn: 1,
@@ -47,6 +64,7 @@ const STARTER_PRACTICE_PUZZLES: ChessPuzzle[] = [
     playerColor: 'w',
     solutionUci: ['f3e5', 'c6e5', 'd3d4'],
     solutionSan: ['Nxe5', 'Nxe5', 'd4'],
+    acceptedMovesUci: ['f3e5'],
     theme: 'Fork & Double Attack',
     evalGainCp: 240,
     mateIn: null,
@@ -70,14 +88,15 @@ const STARTER_PRACTICE_PUZZLES: ChessPuzzle[] = [
     playerColor: 'w',
     solutionUci: ['d1d8'],
     solutionSan: ['Rxd8#'],
+    acceptedMovesUci: ['d1d8', 'e1e8'],
     theme: 'Missed Checkmate',
     evalGainCp: 1000,
     mateIn: 1,
     explanation: 'Black has no luft (escape square) for the king. Trading on d8 delivers an immediate back-rank checkmate.',
     hints: [
       'Notice the Black king is trapped behind its pawns on g7 and h7.',
-      'Look at your rook on D1.',
-      'Play Rxd8# for checkmate.',
+      'Look at your rooks on the back file.',
+      'Play Rxd8# (or Re8#) for checkmate.',
     ],
     status: 'unsolved',
     attempts: 0,
@@ -93,11 +112,16 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
   onAddStarterPuzzles,
   onGoToAnalyze,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'unsolved' | 'solved'>('unsolved');
+  const [filter, setFilter] = useState<'due' | 'unsolved' | 'all' | 'solved'>('due');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
+
+  const analytics = useMemo(() => computePuzzleAnalytics(puzzles), [puzzles]);
 
   const filteredPuzzles = useMemo(() => {
     return puzzles.filter((p) => {
+      if (filter === 'due') return isPuzzleDue(p);
       if (filter === 'unsolved') return p.status !== 'solved';
       if (filter === 'solved') return p.status === 'solved';
       return true;
@@ -117,6 +141,8 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
   const [hintLevel, setHintLevel] = useState<number>(0);
   const [feedback, setFeedback] = useState<'idle' | 'correct-step' | 'solved' | 'wrong'>('idle');
   const [lastMoved, setLastMoved] = useState<{ from: string; to: string } | null>(null);
+  const [lastSolveMs, setLastSolveMs] = useState<number | null>(null);
+  const solveStartRef = useRef<number>(Date.now());
 
   useEffect(() => {
     if (activePuzzle) {
@@ -124,9 +150,15 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
       setStepIndex(0);
       setHintLevel(0);
       setFeedback('idle');
+      setLastSolvedReset();
       setLastMoved(activePuzzle.opponentLastMove || null);
+      solveStartRef.current = Date.now();
     }
   }, [activePuzzle?.id]);
+
+  function setLastSolvedReset() {
+    setLastSolveMs(null);
+  }
 
   const handleRetry = () => {
     if (!activePuzzle) return;
@@ -134,7 +166,47 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
     setStepIndex(0);
     setHintLevel(0);
     setFeedback('idle');
+    setLastSolveMs(null);
     setLastMoved(activePuzzle.opponentLastMove || null);
+    solveStartRef.current = Date.now();
+  };
+
+  const handleVerifyQueueWithStockfish = async () => {
+    const targets = puzzles
+      .filter((p) => !p.verifiedDepth || p.verifiedDepth < 16)
+      .slice(0, 6);
+    if (targets.length === 0) {
+      setVerifyMsg('All puzzles in your queue are already verified at Stockfish depth >= 16.');
+      return;
+    }
+    setVerifying(true);
+    setVerifyMsg(null);
+    let updatedCount = 0;
+    let ambiguousCount = 0;
+    try {
+      for (const p of targets) {
+        const res = await verifyPuzzleWithStockfish(
+          p,
+          (opts) => stockfishService.analyzePosition(opts),
+          Math.max(18, settings.defaultDepth)
+        );
+        if (res.valid) {
+          await onUpdatePuzzle(res.puzzle);
+          updatedCount++;
+        } else if (res.ambiguous) {
+          ambiguousCount++;
+        }
+      }
+      setVerifyMsg(
+        `Verified ${updatedCount} puzzle(s) with Stockfish${
+          ambiguousCount > 0 ? ` (${ambiguousCount} ambiguous position(s) flagged)` : ''
+        }.`
+      );
+    } catch {
+      setVerifyMsg('Verification paused or interrupted.');
+    } finally {
+      setVerifying(false);
+    }
   };
 
   const handlePuzzleMove = ({
@@ -150,18 +222,24 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
     const expectedUci = activePuzzle.solutionUci[stepIndex];
     if (!expectedUci) return false;
 
-    const result = validatePuzzleMove(boardFen, from, to, promotion || 'q', expectedUci);
+    const acceptedFirstMoves = stepIndex === 0 ? activePuzzle.acceptedMovesUci : undefined;
+    const result = validatePuzzleMove(
+      boardFen,
+      from,
+      to,
+      promotion || 'q',
+      expectedUci,
+      acceptedFirstMoves
+    );
     if (!result.validChessMove || !result.nextFen) return false;
 
     if (!result.isSolution) {
       playChessSound('error', settings.soundEnabled);
       setFeedback('wrong');
-      void onUpdatePuzzle({
-        ...activePuzzle,
-        attempts: activePuzzle.attempts + 1,
-        status: activePuzzle.status === 'solved' ? 'solved' : 'failed',
-        lastPracticedAt: Date.now(),
-      });
+      // Keep selection locked on current puzzle so explanation/retry remains visible
+      setSelectedId(activePuzzle.id);
+      const elapsed = Date.now() - solveStartRef.current;
+      void onUpdatePuzzle(recordPuzzleAttempt(activePuzzle, false, elapsed));
       return false;
     }
 
@@ -175,26 +253,25 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
       }
     })();
 
-    // Correct player move!
     setBoardFen(result.nextFen);
     setLastMoved({ from, to });
     const nextIdx = stepIndex + 1;
 
-    if (nextIdx >= activePuzzle.solutionUci.length) {
+    // Complete puzzle immediately if final move OR solver used a verified alternative winning move
+    if (nextIdx >= activePuzzle.solutionUci.length || result.isAlternativeSolution) {
       if (wasCapture) {
         playChessSound('capture', settings.soundEnabled);
         setTimeout(() => playChessSound('success', settings.soundEnabled), 120);
       } else {
         playChessSound('success', settings.soundEnabled);
       }
-      setStepIndex(nextIdx);
+      const elapsed = Date.now() - solveStartRef.current;
+      setLastSolveMs(elapsed);
+      setStepIndex(activePuzzle.solutionUci.length);
       setFeedback('solved');
-      void onUpdatePuzzle({
-        ...activePuzzle,
-        attempts: activePuzzle.attempts + 1,
-        status: 'solved',
-        lastPracticedAt: Date.now(),
-      });
+      // Pin selectedId before updating puzzle status so filter changes do NOT skip the Solved screen!
+      setSelectedId(activePuzzle.id);
+      void onUpdatePuzzle(recordPuzzleAttempt(activePuzzle, true, elapsed));
       return true;
     }
 
@@ -246,7 +323,7 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
         <Sparkles className="mx-auto mb-3 h-9 w-9 text-emerald-400" />
         <h1 className="text-xl font-bold text-white">Personalized Puzzle Trainer</h1>
         <p className="mt-2 text-sm text-slate-400">
-          Review any game with Stockfish 19 to automatically turn your blunders, missed wins, and tactical oversights into personalized puzzles.
+          Review any game with Stockfish 19 to automatically turn your blunders, missed wins, defensive saves, and tactical oversights into personalized puzzles.
         </p>
         <div className="mt-6 flex flex-wrap justify-center gap-3">
           <button
@@ -274,24 +351,86 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
         <div>
           <h1 className="text-2xl font-bold text-white">Personalized Tactical Puzzles</h1>
           <p className="mt-1 text-sm text-slate-400">
-            Generated from verified Stockfish blunders, missed checkmates, and tactical oversights.
+            Spaced-repetition training from verified Stockfish mistakes, missed checkmates, and defensive saves.
           </p>
         </div>
-        <div className="flex gap-1 rounded-lg border border-[#272f36] bg-[#15191d] p-1 text-xs">
-          {(['unsolved', 'all', 'solved'] as const).map((f) => (
-            <button
-              key={f}
-              type="button"
-              onClick={() => setFilter(f)}
-              className={`rounded-md px-3 py-1.5 capitalize transition-colors ${
-                filter === f ? 'bg-emerald-600 font-semibold text-white' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              {f}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={verifying}
+            onClick={() => void handleVerifyQueueWithStockfish()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c353d] bg-[#15191d] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500 disabled:opacity-50"
+          >
+            {verifying ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+            )}
+            Verify with Stockfish
+          </button>
+
+          <div className="flex gap-1 rounded-lg border border-[#272f36] bg-[#15191d] p-1 text-xs">
+            {(['due', 'unsolved', 'all', 'solved'] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => {
+                  setFilter(f);
+                  setSelectedId(null);
+                }}
+                className={`rounded-md px-3 py-1.5 capitalize transition-colors ${
+                  filter === f ? 'bg-emerald-600 font-semibold text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {f === 'due' ? `Due (${analytics.dueCount})` : f}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
+
+      {/* Spaced Repetition & Performance Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-lg border border-[#272f36] bg-[#15191d] px-3.5 py-2.5 text-xs">
+          <div className="text-slate-400">Success Rate</div>
+          <div className="mt-0.5 font-mono text-base font-bold text-white">
+            {analytics.totalAttempts > 0 ? `${analytics.successRatePct}%` : '—'}
+          </div>
+          <div className="text-[11px] text-slate-500">{analytics.totalAttempts} attempts</div>
+        </div>
+        <div className="rounded-lg border border-[#272f36] bg-[#15191d] px-3.5 py-2.5 text-xs">
+          <div className="text-slate-400">Avg Solve Time</div>
+          <div className="mt-0.5 font-mono text-base font-bold text-white">
+            {analytics.avgSolveTimeMs > 0 ? `${(analytics.avgSolveTimeMs / 1000).toFixed(1)}s` : '—'}
+          </div>
+          <div className="text-[11px] text-slate-500">SM-2 spaced queue</div>
+        </div>
+        <div className="rounded-lg border border-[#272f36] bg-[#15191d] px-3.5 py-2.5 text-xs">
+          <div className="text-slate-400">Most Missed Theme</div>
+          <div className="mt-0.5 truncate text-sm font-semibold text-amber-300">
+            {analytics.failedThemes[0]?.theme || 'None yet'}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {analytics.repeatedMistakePuzzles.length} repeated mistake(s)
+          </div>
+        </div>
+        <div className="rounded-lg border border-[#272f36] bg-[#15191d] px-3.5 py-2.5 text-xs">
+          <div className="text-slate-400">Trend Over Time</div>
+          <div className="mt-0.5 font-mono text-sm font-bold text-emerald-400">
+            {analytics.improvementOverTime.recentSuccessPct !== null &&
+            analytics.improvementOverTime.olderSuccessPct !== null
+              ? `${analytics.improvementOverTime.olderSuccessPct}% -> ${analytics.improvementOverTime.recentSuccessPct}%`
+              : 'Need >= 4 solves'}
+          </div>
+          <div className="text-[11px] text-slate-500">Earlier vs recent rate</div>
+        </div>
+      </div>
+
+      {verifyMsg && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
+          {verifyMsg}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: Solving Board */}
@@ -302,7 +441,10 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
                 <span className="font-semibold text-white">
                   Find the best move for {activePuzzle.playerColor === 'w' ? 'White' : 'Black'}
                 </span>
-                <span className="font-mono text-emerald-400">{activePuzzle.theme}</span>
+                <span className="font-mono text-emerald-400">
+                  {activePuzzle.theme}
+                  {activePuzzle.verifiedDepth ? ` · d${activePuzzle.verifiedDepth}` : ''}
+                </span>
               </div>
 
               <Chessboard
@@ -325,9 +467,17 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
         <div className="space-y-4 lg:col-span-6">
           {activePuzzle && (
             <div className="space-y-4 rounded-xl border border-[#272f36] bg-[#15191d] p-5">
-              <div>
-                <div className="text-xs text-slate-400">Source Position</div>
-                <div className="mt-0.5 text-sm font-semibold text-white">{activePuzzle.sourceLabel}</div>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs text-slate-400">Source Position</div>
+                  <div className="mt-0.5 text-sm font-semibold text-white">{activePuzzle.sourceLabel}</div>
+                </div>
+                {activePuzzle.intervalDays && activePuzzle.intervalDays > 0 ? (
+                  <span className="inline-flex items-center gap-1 rounded bg-[#0e1113] px-2 py-1 font-mono text-[11px] text-slate-300">
+                    <Clock className="h-3 w-3 text-emerald-400" />
+                    Next: {activePuzzle.intervalDays}d
+                  </span>
+                ) : null}
               </div>
 
               {feedback === 'wrong' && (
@@ -345,9 +495,16 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
 
               {feedback === 'solved' && (
                 <div className="space-y-2 rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-3.5 text-xs text-emerald-100">
-                  <div className="flex items-center gap-2 font-semibold text-emerald-300">
-                    <CheckCircle2 className="h-4 w-4" />
-                    Puzzle Solved!
+                  <div className="flex items-center justify-between gap-2 font-semibold text-emerald-300">
+                    <span className="inline-flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4" />
+                      Puzzle Solved!
+                    </span>
+                    {lastSolveMs !== null && (
+                      <span className="font-mono text-[11px] text-emerald-200">
+                        {(lastSolveMs / 1000).toFixed(1)}s
+                      </span>
+                    )}
                   </div>
                   <p className="leading-relaxed text-slate-200">{activePuzzle.explanation}</p>
                   <div className="font-mono text-emerald-300">
@@ -386,11 +543,13 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
                   <RotateCcw className="h-3.5 w-3.5" />
                   Retry
                 </button>
-                {feedback === 'solved' && filteredPuzzles.length > 1 && (
+                {feedback === 'solved' && puzzles.length > 1 && (
                   <button
                     type="button"
                     onClick={() => {
-                      const next = filteredPuzzles.find((p) => p.id !== activePuzzle.id);
+                      const next =
+                        filteredPuzzles.find((p) => p.id !== activePuzzle.id) ||
+                        puzzles.find((p) => p.id !== activePuzzle.id);
                       if (next) setSelectedId(next.id);
                     }}
                     className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
@@ -407,7 +566,7 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
             <div className="mb-2.5 flex items-center justify-between text-xs">
               <span className="font-semibold text-white">Puzzle Queue ({filteredPuzzles.length})</span>
               <span className="text-slate-400">
-                {puzzles.filter((p) => p.status === 'solved').length} / {puzzles.length} solved
+                {analytics.solvedCount} / {analytics.total} solved · {analytics.dueCount} due
               </span>
             </div>
             <div className="max-h-72 divide-y divide-[#222930] overflow-y-auto rounded-lg border border-[#272f36] bg-[#0e1113]">
@@ -424,10 +583,11 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
                     <div className="truncate font-medium text-white">{p.sourceLabel}</div>
                     <div className="text-[11px] text-slate-400">
                       {p.theme} · {p.isStarter ? 'Starter Practice' : `-${(p.evalGainCp / 100).toFixed(1)} swing`}
+                      {p.attempts > 0 ? ` · ${p.attempts} try` : ''}
                     </div>
                   </div>
                   <span className="shrink-0 font-mono text-[11px] capitalize">
-                    {p.status === 'solved' ? 'Solved' : p.status === 'failed' ? 'Retry' : 'New'}
+                    {p.status === 'solved' ? (isPuzzleDue(p) ? 'Due' : 'Solved') : p.status === 'failed' ? 'Retry' : 'New'}
                   </span>
                 </button>
               ))}

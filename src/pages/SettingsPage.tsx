@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
-import { Cpu, Download, Save, Trash2, Volume2 } from 'lucide-react';
+import { Cpu, Download, RefreshCw, Save, Trash2, Volume2 } from 'lucide-react';
 import { BOARD_THEME_LIST, WOOD_GRAIN_OVERLAY } from '../chess/boardThemes';
 import type { AnalysisSettings, BoardThemeId, PieceStyleId } from '../chess/types';
 import { ChessPieceSvg, PIECE_STYLE_META } from '../components/ChessPieceSvg';
-import { detectEngineCapabilities } from '../engine/stockfishService';
+import { detectEngineCapabilities, stockfishService } from '../engine/stockfishService';
 import { clearAllLocalData, exportAllLocalData } from '../storage/db';
 import { playChessSound } from '../utils/sound';
 
@@ -21,14 +21,44 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [draft, setDraft] = useState<AnalysisSettings>(settings);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [restartingEngine, setRestartingEngine] = useState(false);
 
   const caps = detectEngineCapabilities();
+  const canMultithread = caps.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
+  const maxThreads = canMultithread ? Math.max(1, Math.min(8, caps.hardwareConcurrency)) : 1;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSaveSettings(draft);
-    setSavedMsg('Settings saved locally to IndexedDB.');
+    const normalized: AnalysisSettings = {
+      ...draft,
+      threads: Math.max(1, Math.min(maxThreads, draft.threads || 1)),
+      hashSizeMb: draft.hashSizeMb ?? 32,
+      adaptiveDepth: draft.adaptiveDepth ?? true,
+    };
+    setDraft(normalized);
+    stockfishService.configure({
+      threads: normalized.threads,
+      hashMb: normalized.hashSizeMb,
+    });
+    await onSaveSettings(normalized);
+    setSavedMsg('Settings saved locally to IndexedDB and applied to Stockfish.');
     setTimeout(() => setSavedMsg(null), 2500);
+  };
+
+  const handleRestartEngine = async () => {
+    setRestartingEngine(true);
+    try {
+      stockfishService.configure({
+        threads: Math.max(1, Math.min(maxThreads, draft.threads || 1)),
+        hashMb: draft.hashSizeMb ?? 32,
+      });
+      await stockfishService.restartWorker();
+      setSavedMsg('Stockfish 19 worker restarted cleanly.');
+    } catch (err) {
+      setSavedMsg(err instanceof Error ? err.message : 'Failed to restart Stockfish worker.');
+    } finally {
+      setRestartingEngine(false);
+    }
   };
 
   const handleExportBackup = async () => {
@@ -54,15 +84,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       <div>
         <h1 className="text-2xl font-bold text-white">Engine &amp; Board Settings</h1>
         <p className="mt-1 text-sm text-slate-400">
-          Configure Stockfish 19 WASM depth, Multi-PV, move classification thresholds, and board preferences.
+          Configure Stockfish 19 WASM depth, hardware threads, hash table size, move classification thresholds, and board preferences.
         </p>
       </div>
 
       {/* Hardware Capabilities Card */}
       <div className="rounded-xl border border-[#272f36] bg-[#15191d] p-5">
-        <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-white">
-          <Cpu className="h-4 w-4 text-emerald-400" />
-          <span>Browser Engine Environment</span>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm font-semibold text-white">
+          <div className="flex items-center gap-2">
+            <Cpu className="h-4 w-4 text-emerald-400" />
+            <span>Browser Engine Environment</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRestartEngine}
+            disabled={restartingEngine}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c353d] bg-[#0e1113] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-emerald-500 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-emerald-400 ${restartingEngine ? 'animate-spin' : ''}`} />
+            {restartingEngine ? 'Restarting...' : 'Restart Engine'}
+          </button>
         </div>
         <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
           <div className="rounded-lg border border-[#272f36] bg-[#0e1113] p-3">
@@ -78,8 +119,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="mt-1 font-mono font-semibold text-white tabular-nums">{caps.hardwareConcurrency}</div>
           </div>
           <div className="rounded-lg border border-[#272f36] bg-[#0e1113] p-3">
-            <div className="text-slate-400">Cross-Origin Isolated</div>
-            <div className="mt-1 font-mono font-semibold text-white">{caps.crossOriginIsolated ? 'Multi-thread' : 'Single-thread safe'}</div>
+            <div className="text-slate-400">Threading Mode</div>
+            <div className="mt-1 font-mono font-semibold text-white">
+              {canMultithread ? `Multi-thread (up to ${maxThreads})` : 'Single-thread safe'}
+            </div>
           </div>
         </div>
       </div>
@@ -96,9 +139,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               onChange={(e) => setDraft({ ...draft, defaultDepth: Number(e.target.value) })}
               className="w-full rounded-lg border border-[#2c353d] bg-[#0e1113] px-3 py-2 text-sm text-white"
             >
-              <option value={14}>Depth 14 (Fast)</option>
-              <option value={18}>Depth 18 (Recommended Default)</option>
-              <option value={22}>Depth 22 (Deep)</option>
+              <option value={12}>Depth 12 (Ultra Fast)</option>
+              <option value={14}>Depth 14 (Fast Recommended Default)</option>
+              <option value={16}>Depth 16 (Balanced)</option>
+              <option value={18}>Depth 18 (Deep)</option>
+              <option value={22}>Depth 22 (Deep+)</option>
               <option value={25}>Depth 25 (Master)</option>
               <option value={28}>Depth 28 (Maximum)</option>
             </select>
@@ -121,8 +166,53 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </select>
           </div>
 
+          <div>
+            <label htmlFor="set-threads" className="mb-1.5 block text-xs font-medium text-slate-300">
+              Stockfish Worker Threads {!canMultithread && '(Locked to 1 in non-isolated iframe)'}
+            </label>
+            <select
+              id="set-threads"
+              value={canMultithread ? Math.min(maxThreads, draft.threads || 1) : 1}
+              disabled={!canMultithread}
+              onChange={(e) => setDraft({ ...draft, threads: Number(e.target.value) })}
+              className="w-full rounded-lg border border-[#2c353d] bg-[#0e1113] px-3 py-2 text-sm text-white disabled:opacity-60"
+            >
+              {Array.from({ length: maxThreads }, (_, idx) => idx + 1).map((t) => (
+                <option key={t} value={t}>
+                  {t} {t === 1 ? 'Thread' : 'Threads'}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="set-hash" className="mb-1.5 block text-xs font-medium text-slate-300">
+              Transposition Hash Size
+            </label>
+            <select
+              id="set-hash"
+              value={draft.hashSizeMb ?? 32}
+              onChange={(e) => setDraft({ ...draft, hashSizeMb: Number(e.target.value) })}
+              className="w-full rounded-lg border border-[#2c353d] bg-[#0e1113] px-3 py-2 text-sm text-white"
+            >
+              <option value={16}>16 MB (Low RAM)</option>
+              <option value={32}>32 MB (Recommended)</option>
+              <option value={64}>64 MB (Deep Analysis)</option>
+              <option value={128}>128 MB (High RAM)</option>
+            </select>
+          </div>
+
           <div className="space-y-2 pt-1 text-xs text-slate-200 sm:col-span-2">
             <div className="flex flex-wrap gap-x-6 gap-y-2">
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={draft.adaptiveDepth ?? true}
+                  onChange={(e) => setDraft({ ...draft, adaptiveDepth: e.target.checked })}
+                  className="accent-emerald-500"
+                />
+                Adaptive Depth (prevents UI stalls on single-threaded devices)
+              </label>
               <label className="flex cursor-pointer items-center gap-2">
                 <input
                   type="checkbox"

@@ -10,6 +10,15 @@ const PIECE_VALUES: Record<PieceSymbol, number> = {
   k: 0,
 };
 
+const EXCHANGE_VALUES: Record<PieceSymbol, number> = {
+  p: 100,
+  n: 300,
+  b: 300,
+  r: 500,
+  q: 900,
+  k: 0,
+};
+
 const PIECE_NAMES: Record<PieceSymbol, string> = {
   p: 'pawn',
   n: 'knight',
@@ -71,8 +80,74 @@ export function determineGamePhase(fen: string, ply: number): GamePhase {
 }
 
 /**
+ * Detects genuine tactical sacrifices: moves where the mover leaves a non-pawn piece
+ * (either the moved piece or another piece) capturable with >= 100cp net material deficit
+ * after immediate recapture, while Stockfish confirms full tactical compensation.
+ */
+export function detectMaterialSacrifice(params: {
+  fenBefore: string;
+  fenAfter: string;
+  moverColor: Color;
+  playedUci: string;
+  cpAfterMover: number;
+  mateInAfterMover: number | null;
+  cpLoss: number;
+}): boolean {
+  const { fenBefore, fenAfter, moverColor, playedUci, cpAfterMover, mateInAfterMover, cpLoss } = params;
+
+  const hasCompensation =
+    (mateInAfterMover !== null && mateInAfterMover > 0) ||
+    (cpAfterMover >= -30 && cpLoss <= 25);
+  if (!hasCompensation) return false;
+
+  try {
+    const beforeChess = new Chess(fenBefore);
+    const afterChess = new Chess(fenAfter);
+    const toSq = playedUci.slice(2, 4) as Square;
+    const capturedBefore = beforeChess.get(toSq);
+    const capturedValBefore =
+      capturedBefore && capturedBefore.color !== moverColor
+        ? EXCHANGE_VALUES[capturedBefore.type]
+        : 0;
+
+    // Check direct mate-in-1 sacrifice where opponent has zero moves
+    const oppMoves = afterChess.moves({ verbose: true });
+    if (oppMoves.length === 0) return false;
+
+    for (const oppMove of oppMoves) {
+      if (!oppMove.captured) continue;
+      const lostPieceVal = EXCHANGE_VALUES[oppMove.captured];
+      if (lostPieceVal < 300) continue; // Only non-pawn sacrifices
+
+      // Test opponent's capture to check whether mover can recapture on the same square
+      const sim = new Chess(fenAfter);
+      const executed = sim.move({
+        from: oppMove.from,
+        to: oppMove.to,
+        promotion: oppMove.promotion,
+      });
+      if (!executed) continue;
+
+      const recapturable =
+        !sim.isCheckmate() && sim.attackers(oppMove.to, moverColor).length > 0;
+      const recaptureCredit = recapturable ? EXCHANGE_VALUES[oppMove.piece] : 0;
+
+      // Net 2-ply material deficit from mover's viewpoint
+      const netSacrificeCost = lostPieceVal - recaptureCredit - capturedValBefore;
+      if (netSacrificeCost >= 100) {
+        return true;
+      }
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Inspects a position using chess.js attack tables and slider ray-casting
- * to detect hanging pieces, forks, pins, skewers, and back-rank threats.
+ * to detect hanging pieces, forks, pins, skewers, discovered attacks, and back-rank threats.
  */
 export function detectTacticalMotifs(params: {
   fenBefore: string;
@@ -86,6 +161,7 @@ export function detectTacticalMotifs(params: {
   scoreCpAfterMover: number;
   mateInBefore: number | null;
   mateInAfter: number | null;
+  isSacrifice?: boolean;
 }): TacticalMotif[] {
   const motifs: TacticalMotif[] = [];
   const {
@@ -100,6 +176,7 @@ export function detectTacticalMotifs(params: {
     scoreCpAfterMover,
     mateInBefore,
     mateInAfter,
+    isSacrifice,
   } = params;
 
   const opponentColor: Color = moverColor === 'w' ? 'b' : 'w';
@@ -119,7 +196,11 @@ export function detectTacticalMotifs(params: {
       squares: [],
       severity: 'critical',
     });
-  } else if (moverHadMateBefore && (!mateInAfter || (moverColor === 'w' ? mateInAfter <= 0 : mateInAfter >= 0)) && playedUci !== bestMoveUci) {
+  } else if (
+    moverHadMateBefore &&
+    (!mateInAfter || (moverColor === 'w' ? mateInAfter <= 0 : mateInAfter >= 0)) &&
+    playedUci !== bestMoveUci
+  ) {
     motifs.push({
       type: 'Missed Mate',
       description: `Missed a forced checkmate starting with ${bestMoveSan}.`,
@@ -128,7 +209,7 @@ export function detectTacticalMotifs(params: {
     });
   }
 
-  // 2. Hanging pieces after the played move (pieces belonging to mover that are now undefended & attacked, or attacked by lesser piece)
+  // 2. Hanging pieces after the played move (only flagged if eval didn't prove full compensation)
   try {
     const afterChess = new Chess(fenAfter);
     const board = afterChess.board();
@@ -137,21 +218,20 @@ export function detectTacticalMotifs(params: {
       for (let f = 0; f < 8; f++) {
         const piece = board[r][f];
         if (!piece || piece.type === 'k' || piece.type === 'p') continue;
-        const sq = toSquare(7 - (7 - f), 7 - r);
+        const sq = toSquare(f, 7 - r);
         if (!sq) continue;
         const attackers = afterChess.attackers(sq, opponentColor);
         if (attackers.length === 0) continue;
         const defenders = afterChess.attackers(sq, piece.color);
 
-        if (piece.color === moverColor && defenders.length === 0 && attackers.length > 0) {
+        if (piece.color === moverColor && defenders.length === 0 && attackers.length > 0 && !isSacrifice) {
           motifs.push({
             type: 'Hanging Piece',
             description: `${PIECE_NAMES[piece.type].toUpperCase()} on ${sq} is undefended and attacked.`,
             squares: [sq],
             severity: PIECE_VALUES[piece.type] >= 500 ? 'critical' : 'warning',
           });
-        } else if (piece.color === moverColor && attackers.length > 0) {
-          // Attacked by a lower-value piece
+        } else if (piece.color === moverColor && attackers.length > 0 && !isSacrifice) {
           const minAttackerVal = Math.min(
             ...attackers.map((aSq) => {
               const ap = afterChess.get(aSq);
@@ -171,7 +251,7 @@ export function detectTacticalMotifs(params: {
     }
 
     // 3. Missed capture or tactical best move in the position BEFORE the move
-    if (playedUci !== bestMoveUci && scoreCpBeforeMover - scoreCpAfterMover >= 80) {
+    if (playedUci !== bestMoveUci && scoreCpBeforeMover - scoreCpAfterMover >= 80 && bestMoveUci.length >= 4) {
       const beforeChess = new Chess(fenBefore);
       const bestFrom = bestMoveUci.slice(0, 2) as Square;
       const bestTo = bestMoveUci.slice(2, 4) as Square;
@@ -226,19 +306,20 @@ export function detectTacticalMotifs(params: {
       }
     }
 
-    // 4. Detect Pins & Skewers against mover after their move (or created by played move)
+    // 4. Detect Pins & Skewers against mover after their move
     const pinMotif = findSliderPinOrSkewer(afterChess, opponentColor, moverColor);
     if (pinMotif) {
       motifs.push(pinMotif);
     }
 
-    // 5. Material Sacrifice detection if player gave up material cleanly without losing eval
-    const matBefore = calculateMaterialBalance(fenBefore);
-    const matAfter = calculateMaterialBalance(fenAfter);
-    const matSwing = moverColor === 'w' ? matAfter.diff - matBefore.diff : matBefore.diff - matAfter.diff;
-    if (matSwing <= -2 && scoreCpAfterMover >= -20 && playedSan !== bestMoveSan) {
-      // ignore if played move simply blundered
-    } else if (matSwing <= -1 && scoreCpAfterMover >= scoreCpBeforeMover - 40 && scoreCpAfterMover >= 0) {
+    // 5. Detect Back-Rank Weakness if king has no luft on back rank and opponent has major pieces
+    const backRankMotif = detectBackRankWeakness(afterChess, moverColor, opponentColor);
+    if (backRankMotif && scoreCpAfterMover < scoreCpBeforeMover - 50) {
+      motifs.push(backRankMotif);
+    }
+
+    // 6. Material Sacrifice motif
+    if (isSacrifice) {
       motifs.push({
         type: 'Material Sacrifice',
         description: `Sacrifices material (${playedSan}) while maintaining full compensation.`,
@@ -258,6 +339,60 @@ export function detectTacticalMotifs(params: {
     seen.add(key);
     return true;
   });
+}
+
+function detectBackRankWeakness(
+  chess: Chess,
+  defenderColor: Color,
+  attackerColor: Color
+): TacticalMotif | null {
+  const board = chess.board();
+  const backRankIndex = defenderColor === 'w' ? 7 : 0;
+  const secondRankIndex = defenderColor === 'w' ? 6 : 1;
+
+  let kingFile = -1;
+  let attackerHasMajorPiece = false;
+
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const cell = board[r][f];
+      if (!cell) continue;
+      if (r === backRankIndex && cell.color === defenderColor && cell.type === 'k') {
+        kingFile = f;
+      }
+      if (cell.color === attackerColor && (cell.type === 'r' || cell.type === 'q')) {
+        attackerHasMajorPiece = true;
+      }
+    }
+  }
+
+  if (kingFile === -1 || !attackerHasMajorPiece) return null;
+
+  // Check if king's adjacent escape squares on the 2nd/7th rank are blocked by own pawns
+  let blockedEscapes = 0;
+  let totalEscapes = 0;
+  for (let df = -1; df <= 1; df++) {
+    const nf = kingFile + df;
+    if (nf < 0 || nf > 7) continue;
+    totalEscapes++;
+    const blocker = board[secondRankIndex][nf];
+    if (blocker && blocker.color === defenderColor && blocker.type === 'p') {
+      blockedEscapes++;
+    }
+  }
+
+  if (totalEscapes > 0 && blockedEscapes === totalEscapes) {
+    const kingSq = toSquare(kingFile, 7 - backRankIndex);
+    if (kingSq) {
+      return {
+        type: 'Back Rank Weakness',
+        description: `King on ${kingSq} has no escape luft and faces back-rank threats.`,
+        squares: [kingSq],
+        severity: 'warning',
+      };
+    }
+  }
+  return null;
 }
 
 function findSliderPinOrSkewer(

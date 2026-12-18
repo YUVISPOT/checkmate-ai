@@ -1,3 +1,4 @@
+import { evalToWinPercent } from './classification';
 import type {
   AnalyzedMove,
   GameHeaders,
@@ -21,6 +22,33 @@ export interface PhaseInsightRow {
   label: string;
   white: PlayerPhaseInsight;
   black: PlayerPhaseInsight;
+}
+
+export interface ReviewMomentHighlight {
+  ply: number;
+  moveNumber: number;
+  color: PieceColor;
+  label: string;
+  detail: string;
+  classification: MoveClassification;
+}
+
+export interface GameReviewReport {
+  biggestBlunder: ReviewMomentHighlight | null;
+  biggestMistake: ReviewMomentHighlight | null;
+  missedWinningOpportunity: ReviewMomentHighlight | null;
+  turningPoint: ReviewMomentHighlight | null;
+  bestMove: ReviewMomentHighlight | null;
+  bestTacticalOpportunity: ReviewMomentHighlight | null;
+  openingMistakes: ReviewMomentHighlight[];
+  middlegameWeaknesses: ReviewMomentHighlight[];
+  endgameMistakes: ReviewMomentHighlight[];
+  positionControl: {
+    whiteWinningPlies: number;
+    balancedPlies: number;
+    blackWinningPlies: number;
+    summary: string;
+  };
 }
 
 export const CLASSIFICATION_DISPLAY_ORDER: Array<{
@@ -166,6 +194,163 @@ export function computePhaseInsights(moves: AnalyzedMove[]): PhaseInsightRow[] {
       black: summarizeMoves(filterPhase(moves, 'b', 'endgame')),
     },
   ];
+}
+
+function moveLabel(m: AnalyzedMove): string {
+  return `${m.moveNumber}${m.color === 'w' ? '.' : '...'} ${m.san}`;
+}
+
+function toHighlight(m: AnalyzedMove, detail: string): ReviewMomentHighlight {
+  return {
+    ply: m.ply,
+    moveNumber: m.moveNumber,
+    color: m.color,
+    label: moveLabel(m),
+    detail,
+    classification: m.classification,
+  };
+}
+
+export function computeGameReviewReport(
+  analysis: NonNullable<GameRecord['analysis']>
+): GameReviewReport {
+  const moves = analysis.moves;
+
+  const blunders = moves
+    .filter((m) => m.classification === 'Blunder')
+    .sort((a, b) => b.winPctLoss - a.winPctLoss || b.cpLoss - a.cpLoss);
+  const biggestBlunder = blunders[0]
+    ? toHighlight(
+        blunders[0],
+        `Cost ${blunders[0].winPctLoss.toFixed(1)}% win prob (-${(blunders[0].cpLoss / 100).toFixed(1)}). Best: ${blunders[0].bestMoveSan}`
+      )
+    : null;
+
+  const mistakes = moves
+    .filter((m) => m.classification === 'Mistake')
+    .sort((a, b) => b.winPctLoss - a.winPctLoss || b.cpLoss - a.cpLoss);
+  const biggestMistake = mistakes[0]
+    ? toHighlight(
+        mistakes[0],
+        `Lost ${mistakes[0].winPctLoss.toFixed(1)}% win prob (-${mistakes[0].cpLoss}cp). Best: ${mistakes[0].bestMoveSan}`
+      )
+    : null;
+
+  const missedWins = moves
+    .filter((m) => m.classification === 'Missed Win')
+    .sort((a, b) => b.winPctLoss - a.winPctLoss || b.cpLoss - a.cpLoss);
+  const missedWinningOpportunity = missedWins[0]
+    ? toHighlight(
+        missedWins[0],
+        `Dropped from ${missedWins[0].winPctBefore.toFixed(0)}% win prob. Winning move: ${missedWins[0].bestMoveSan}`
+      )
+    : null;
+
+  const swingCandidates = moves
+    .filter(
+      (m) =>
+        m.classification !== 'Book' &&
+        (m.winPctLoss >= 8 || m.classification === 'Brilliant' || m.classification === 'Great')
+    )
+    .sort((a, b) => {
+      const aScore = a.winPctLoss + (a.classification === 'Brilliant' || a.classification === 'Great' ? 18 : 0);
+      const bScore = b.winPctLoss + (b.classification === 'Brilliant' || b.classification === 'Great' ? 18 : 0);
+      return bScore - aScore;
+    });
+  const turningPoint = swingCandidates[0]
+    ? toHighlight(
+        swingCandidates[0],
+        swingCandidates[0].classification === 'Brilliant' || swingCandidates[0].classification === 'Great'
+          ? `${swingCandidates[0].classification} move shifted the game decisively`
+          : `Largest evaluation swing (-${swingCandidates[0].winPctLoss.toFixed(1)}% win prob); ${swingCandidates[0].bestMoveSan} kept balance`
+      )
+    : null;
+
+  const topPositive = moves
+    .filter(
+      (m) =>
+        m.classification === 'Brilliant' ||
+        m.classification === 'Great' ||
+        m.classification === 'Best'
+    )
+    .sort((a, b) => {
+      const rank = (c: MoveClassification) => (c === 'Brilliant' ? 3 : c === 'Great' ? 2 : 1);
+      const diff = rank(b.classification) - rank(a.classification);
+      if (diff !== 0) return diff;
+      const aGap = a.evalBefore.lines[1]?.scoreCp !== undefined ? Math.abs(a.cpAfter - (a.evalBefore.lines[1].scoreCp ?? 0)) : 0;
+      const bGap = b.evalBefore.lines[1]?.scoreCp !== undefined ? Math.abs(b.cpAfter - (b.evalBefore.lines[1].scoreCp ?? 0)) : 0;
+      return bGap - aGap || a.ply - b.ply;
+    });
+  const bestMove = topPositive[0]
+    ? toHighlight(
+        topPositive[0],
+        topPositive[0].shortExplanation || `${topPositive[0].classification} choice at move ${topPositive[0].moveNumber}`
+      )
+    : null;
+
+  const tacticalMove = moves.find(
+    (m) =>
+      m.classification === 'Brilliant' ||
+      m.classification === 'Great' ||
+      m.classification === 'Missed Win' ||
+      m.tacticalMotifs.some((t) => t.type !== 'Material Sacrifice')
+  );
+  const bestTacticalOpportunity = tacticalMove
+    ? toHighlight(
+        tacticalMove,
+        tacticalMove.tacticalMotifs[0]?.description ||
+          `${tacticalMove.classification} tactical moment (engine line: ${tacticalMove.bestMoveSan})`
+      )
+    : null;
+
+  const errorSet = new Set<MoveClassification>(['Inaccuracy', 'Mistake', 'Blunder', 'Missed Win']);
+  const toPhaseErrors = (phase: GamePhase) =>
+    moves
+      .filter((m) => m.phase === phase && errorSet.has(m.classification))
+      .map((m) =>
+        toHighlight(m, `${m.classification} (-${m.cpLoss}cp) — best ${m.bestMoveSan}`)
+      );
+
+  const openingMistakes = toPhaseErrors('opening');
+  const middlegameWeaknesses = toPhaseErrors('middlegame');
+  const endgameMistakes = toPhaseErrors('endgame');
+
+  let whiteWinningPlies = 0;
+  let balancedPlies = 0;
+  let blackWinningPlies = 0;
+  for (const m of moves) {
+    const whiteWinPct = evalToWinPercent(m.evalAfter.scoreCp, m.evalAfter.mateIn, m.evalAfter.wdl);
+    if (whiteWinPct >= 62) whiteWinningPlies++;
+    else if (whiteWinPct <= 38) blackWinningPlies++;
+    else balancedPlies++;
+  }
+
+  let summary = 'Balanced back-and-forth contest.';
+  if (whiteWinningPlies > blackWinningPlies * 2 && whiteWinningPlies >= 5) {
+    summary = `White held winning control for ${whiteWinningPlies} of ${moves.length} plies.`;
+  } else if (blackWinningPlies > whiteWinningPlies * 2 && blackWinningPlies >= 5) {
+    summary = `Black held winning control for ${blackWinningPlies} of ${moves.length} plies.`;
+  } else if (whiteWinningPlies >= 4 && blackWinningPlies >= 4) {
+    summary = `Both sides held winning edges (White ${whiteWinningPlies} plies, Black ${blackWinningPlies} plies).`;
+  }
+
+  return {
+    biggestBlunder,
+    biggestMistake,
+    missedWinningOpportunity,
+    turningPoint,
+    bestMove,
+    bestTacticalOpportunity,
+    openingMistakes,
+    middlegameWeaknesses,
+    endgameMistakes,
+    positionControl: {
+      whiteWinningPlies,
+      balancedPlies,
+      blackWinningPlies,
+      summary,
+    },
+  };
 }
 
 export function buildCoachHeadline(

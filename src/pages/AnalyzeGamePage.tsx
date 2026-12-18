@@ -74,6 +74,7 @@ interface AnalyzeGamePageProps {
   game: GameRecord | null;
   games?: GameRecord[];
   settings: AnalysisSettings;
+  reviewRequestToken?: number;
   onGameUpdated: (game: GameRecord, extractedPuzzles: ChessPuzzle[]) => void;
   onSelectGame?: (gameId: string) => void;
   onLoadSampleGame?: (sampleIndex?: number) => Promise<void>;
@@ -151,6 +152,7 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
   game,
   games,
   settings,
+  reviewRequestToken = 0,
   onGameUpdated,
   onSelectGame,
   onLoadSampleGame,
@@ -182,6 +184,8 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
   const [engineError, setEngineError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const liveAbortRef = useRef<AbortController | null>(null);
+  const autoStartedKeyRef = useRef<string | null>(null);
+  const startAnalysisRef = useRef<(() => Promise<void>) | null>(null);
 
   // AI Coach state
   const [coachViewMode, setCoachViewMode] = useState<'summary' | 'review'>(
@@ -197,10 +201,22 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
   const autoSpeakRef = useRef(coachVoice.autoSpeak);
   autoSpeakRef.current = coachVoice.autoSpeak;
 
+  useEffect(() => {
+    setDepthOverride(settings.defaultDepth);
+  }, [settings.defaultDepth]);
+
   // Sync orientation & reset transient sub-modes when switching games
   useEffect(() => {
     if (game) {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+        stockfishService.stopActiveSearch();
+      }
+      liveAbortRef.current?.abort();
       coachVoice.stop();
+      setIsAnalyzingGame(false);
+      setProgress(null);
       setOrientation(game.playerPerspective || 'w');
       setCurrentPly(game.moves.length > 0 ? 1 : 0);
       setVariationFens(null);
@@ -221,11 +237,15 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
     return () => {
       abortRef.current?.abort();
       liveAbortRef.current?.abort();
+      stockfishService.stopActiveSearch();
       coachVoice.stop();
     };
   }, [coachVoice.stop]);
 
-  const initialFen = useMemo(() => new Chess().fen(), []);
+  const initialFen = useMemo(
+    () => game?.headers.startFen || game?.moves[0]?.fenBefore || new Chess().fen(),
+    [game]
+  );
 
   const activeFen = useMemo(() => {
     if (retryState) {
@@ -255,11 +275,17 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
     return game.moves[currentPly - 1]?.fenAfter || initialFen;
   }, [game, currentPly, variationFens, initialFen, retryState, followUpState]);
 
-  // Automatic live Stockfish evaluation (disabled during Retry mode so it doesn't spoil the puzzle)
+  // Automatic live Stockfish evaluation (disabled during Retry mode and when auto full-game review is starting)
   useEffect(() => {
+    const autoReviewPending = Boolean(
+      game &&
+        !game.analysis &&
+        autoStartedKeyRef.current !== `${game.id}:${reviewRequestToken}`
+    );
     const needsLiveEval =
       !retryState &&
       !followUpState &&
+      !autoReviewPending &&
       (Boolean(variationFens) || !game?.analysis);
 
     if (!game || !liveEvalEnabled || isAnalyzingGame || !needsLiveEval) {
@@ -316,7 +342,7 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [activeFen, game, liveEvalEnabled, isAnalyzingGame, variationFens, retryState, followUpState, depthOverride, settings.multiPV]);
+  }, [activeFen, game, liveEvalEnabled, isAnalyzingGame, variationFens, retryState, followUpState, depthOverride, settings.multiPV, reviewRequestToken]);
 
   const activeLastMove = useMemo(() => {
     if (retryState) {
@@ -747,6 +773,10 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
   const handleAnalyzeSinglePosition = async () => {
     setEngineError(null);
     setIsEvaluatingPos(true);
+    stockfishService.configure({
+      threads: settings.threads,
+      hashMb: settings.hashSizeMb ?? 32,
+    });
     try {
       const result = await stockfishService.analyzePosition({
         fen: activeFen,
@@ -783,7 +813,7 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
   };
 
   const handleStartFullAnalysis = async () => {
-    if (!game || isAnalyzingGame) return;
+    if (!game || abortRef.current) return;
     liveAbortRef.current?.abort();
     setIsAutoPlaying(false);
     setRetryState(null);
@@ -811,21 +841,36 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
         signal: controller.signal,
         onProgress: (p) => setProgress(p),
       });
+      if (controller.signal.aborted) return;
       onGameUpdated(analyzedGame, extractedPuzzles);
       setInspectorTab('coach');
       setCoachViewMode('summary');
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== 'AbortError' && !controller.signal.aborted) {
         setEngineError(err instanceof Error ? err.message : 'Stockfish analysis encountered an error.');
       }
     } finally {
-      setIsAnalyzingGame(false);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        setIsAnalyzingGame(false);
+        abortRef.current = null;
+      }
     }
   };
 
+  startAnalysisRef.current = handleStartFullAnalysis;
+
+  // Automatically start Stockfish analysis when opening an unanalyzed game for review
+  useEffect(() => {
+    if (!game || game.analysis || game.moves.length === 0) return;
+    const triggerKey = `${game.id}:${reviewRequestToken}`;
+    if (autoStartedKeyRef.current === triggerKey) return;
+    autoStartedKeyRef.current = triggerKey;
+    void startAnalysisRef.current?.();
+  }, [game?.id, game?.analysis, game?.moves.length, reviewRequestToken]);
+
   const handleStopAnalysis = () => {
     abortRef.current?.abort();
+    abortRef.current = null;
     stockfishService.stopActiveSearch();
     setIsAnalyzingGame(false);
   };
@@ -837,12 +882,24 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
     const cacheKey = `${analyzedMove.ply}:${coachLevel}:${preferEngineOnly}:${q || 'default'}`;
     setCoachLoading(true);
     setCoachDrawerOpen(true);
+    const recurringMistakes = Array.from(
+      new Set(
+        (game?.analysis?.moves || [])
+          .filter(
+            (m) =>
+              m.color === analyzedMove.color &&
+              (m.classification === 'Blunder' || m.classification === 'Mistake')
+          )
+          .flatMap((m) => m.tacticalMotifs.map((t) => t.type))
+      )
+    ).slice(0, 4);
     try {
       const res = await requestCoachExplanation({
         move: analyzedMove,
         level: coachLevel,
         question: q,
         openingName: openingInfo?.name,
+        recurringMistakes,
         preferEngineOnly,
       });
       setCoachResponses((prev) => ({ ...prev, [cacheKey]: res }));
@@ -982,9 +1039,11 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
                 aria-label="Stockfish analysis depth"
                 className="rounded-md border border-[#2c353d] bg-[#0e1113] px-2 py-1.5 font-mono text-xs text-white focus:border-emerald-500 focus:outline-none"
               >
+                <option value={12}>12 (Ultra Fast)</option>
                 <option value={14}>14 (Fast)</option>
-                <option value={18}>18 (Default)</option>
-                <option value={22}>22 (Deep)</option>
+                <option value={16}>16 (Balanced)</option>
+                <option value={18}>18 (Deep)</option>
+                <option value={22}>22 (Deep+)</option>
                 <option value={25}>25 (Master)</option>
                 <option value={28}>28 (Max)</option>
               </select>
@@ -1081,6 +1140,7 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
             <EvalBar
               scoreCpWhite={retryState && !retryState.revealed ? 0 : activeEvaluation?.scoreCp ?? 0}
               mateInWhite={retryState && !retryState.revealed ? null : activeEvaluation?.mateIn ?? null}
+              wdlWhite={retryState && !retryState.revealed ? undefined : activeEvaluation?.wdl}
               orientation={orientation}
               heightClass="min-h-[260px]"
               isLive={isAnalyzingGame || isEvaluatingPos}
@@ -2192,10 +2252,71 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
                                   <p className="leading-relaxed text-slate-200">{activeCoachResponse.explanation}</p>
                                   {activeCoachResponse.tacticalIdea && (
                                     <p className="text-slate-300">
-                                      <strong className="text-slate-100">Idea: </strong>
+                                      <strong className="text-slate-100">Tactical Idea: </strong>
                                       {activeCoachResponse.tacticalIdea}
                                     </p>
                                   )}
+                                  {activeCoachResponse.opponentThreats && (
+                                    <p className="text-slate-300">
+                                      <strong className="text-amber-200">Opponent Threats: </strong>
+                                      {activeCoachResponse.opponentThreats}
+                                    </p>
+                                  )}
+                                  {activeCoachResponse.positionalPlan && (
+                                    <p className="text-slate-300">
+                                      <strong className="text-sky-200">Plan: </strong>
+                                      {activeCoachResponse.positionalPlan}
+                                    </p>
+                                  )}
+                                  {activeCoachResponse.candidateComparisons &&
+                                    activeCoachResponse.candidateComparisons.length > 0 && (
+                                      <div className="space-y-1 pt-1">
+                                        <div className="text-[11px] font-semibold text-slate-300">
+                                          Candidate Moves
+                                        </div>
+                                        {activeCoachResponse.candidateComparisons.map((c) => (
+                                          <div
+                                            key={c.moveSan}
+                                            className="flex items-start justify-between gap-2 rounded bg-[#0e1113] px-2 py-1 text-[11px]"
+                                          >
+                                            <span>
+                                              <strong className="font-mono text-emerald-300">
+                                                {c.moveSan}
+                                              </strong>{' '}
+                                              <span className="text-slate-300">— {c.summary}</span>
+                                            </span>
+                                            <span className="shrink-0 font-mono text-slate-400">
+                                              {c.evalLabel}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  {activeCoachResponse.validatedVariations &&
+                                    activeCoachResponse.validatedVariations.length > 0 && (
+                                      <div className="flex flex-wrap gap-1.5 pt-1">
+                                        {activeCoachResponse.validatedVariations.map((v, vIdx) => (
+                                          <button
+                                            key={`${v.label}_${vIdx}`}
+                                            type="button"
+                                            onClick={() =>
+                                              handleLaunchFollowUp(
+                                                v.label,
+                                                v.label.startsWith('Refutation')
+                                                  ? analyzedMove.fenAfter
+                                                  : analyzedMove.fenBefore,
+                                                v.movesUci,
+                                                false
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/20"
+                                          >
+                                            <FastForward className="h-3 w-3" />
+                                            Demonstrate: {v.label} ({v.movesSan.slice(0, 3).join(' ')})
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
                                   {activeCoachResponse.suggestedFocus && (
                                     <p className="text-slate-400">
                                       <strong className="text-slate-200">Takeaway: </strong>
@@ -2226,10 +2347,14 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
 
               {inspectorTab === 'engine' && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs text-slate-400">
                       {activeEvaluation
-                        ? `${activeEvaluation.engineName} · Depth ${activeEvaluation.depth} · ${activeEvaluation.nodes.toLocaleString()} nodes`
+                        ? `${activeEvaluation.engineName} · Depth ${activeEvaluation.depth} · ${activeEvaluation.nodes.toLocaleString()} nodes${
+                            activeEvaluation.nps > 0
+                              ? ` (${Math.round(activeEvaluation.nps / 1000)}k nps)`
+                              : ''
+                          }`
                         : 'Run analysis or evaluate position to inspect Multi-PV lines.'}
                     </div>
                     <button
@@ -2241,6 +2366,25 @@ export const AnalyzeGamePage: React.FC<AnalyzeGamePageProps> = ({
                       {isEvaluatingPos ? 'Searching...' : 'Analyze Current FEN'}
                     </button>
                   </div>
+                  {(() => {
+                    const cfg = activeEvaluation?.configUsed || game.analysis?.engineConfig || stockfishService.getStatus().config;
+                    return (
+                      <div className="flex flex-wrap gap-2 text-[11px] font-mono text-slate-400">
+                        <span className="rounded bg-[#0e1113] px-2 py-0.5">
+                          Build: {cfg.flavor.replace('.js', '')}
+                        </span>
+                        <span className="rounded bg-[#0e1113] px-2 py-0.5">
+                          Threads: {cfg.threads}
+                        </span>
+                        <span className="rounded bg-[#0e1113] px-2 py-0.5">
+                          Hash: {cfg.hashMb}MB
+                        </span>
+                        <span className="rounded bg-[#0e1113] px-2 py-0.5">
+                          SIMD: {cfg.simd ? 'Yes' : 'No'}
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                   {activeEvaluation?.wdl && (
                     <div className="space-y-1">

@@ -1,14 +1,35 @@
+import { Chess } from 'chess.js';
+import { formatEval } from './classification';
 import type {
   AnalyzedMove,
+  CoachCandidateComparison,
   CoachExplanationResponse,
   CoachLevel,
   CoachPersona,
+  CoachValidatedVariation,
   GameLessonItem,
   GameLessonResponse,
   GameRecord,
   TrainingPlan,
 } from './types';
 import type { PlayerStatistics } from './stats';
+
+function validateVariationFromFen(startFen: string, movesSan: string[]): { movesSan: string[]; movesUci: string[] } {
+  const validSan: string[] = [];
+  const validUci: string[] = [];
+  try {
+    const chess = new Chess(startFen);
+    for (const san of movesSan.slice(0, 6)) {
+      const res = chess.move(san);
+      if (!res) break;
+      validSan.push(res.san);
+      validUci.push(`${res.from}${res.to}${res.promotion || ''}`);
+    }
+  } catch {
+    return { movesSan: [], movesUci: [] };
+  }
+  return { movesSan: validSan, movesUci: validUci };
+}
 
 /**
  * Deterministic engine-grounded coaching fallback when running offline
@@ -21,6 +42,7 @@ export function buildEngineFallbackExplanation(
   question?: string
 ): CoachExplanationResponse {
   const bestLine = move.evalBefore.lines[0]?.pvSan.slice(0, 4).join(' ') || move.bestMoveSan;
+  const oppReply = move.evalAfter.lines[0]?.pvSan.slice(0, 4).join(' ') || move.evalAfter.bestMoveSan;
   const motifText = move.tacticalMotifs.map((m) => m.description).join(' ');
   const cpDelta = (move.cpLoss / 100).toFixed(2);
 
@@ -50,6 +72,52 @@ export function buildEngineFallbackExplanation(
     explanation = `Answering "${question}": ${explanation}`;
   }
 
+  const opponentThreats =
+    move.cpLoss >= 50 && oppReply
+      ? `After ${move.san}, the opponent's sharpest reply begins with ${oppReply}.`
+      : oppReply
+        ? `Main opponent resource to watch is ${oppReply}.`
+        : 'No immediate tactical refutation exists after this move.';
+
+  const positionalPlan =
+    move.phase === 'opening'
+      ? 'Complete minor-piece development, contest the central squares (e4/d4/e5/d5), and castle before launching wing attacks.'
+      : move.phase === 'endgame'
+        ? 'Centralize your king, activate rooks behind passed pawns, and calculate pawn breakthroughs precisely.'
+        : 'Coordinate your pieces toward weak squares and neutralize opponent counterplay before pushing forward.';
+
+  const candidateComparisons: CoachCandidateComparison[] = move.evalBefore.lines
+    .slice(0, 3)
+    .filter((l) => l.pvSan[0])
+    .map((l, idx) => ({
+      moveSan: l.pvSan[0],
+      evalLabel: formatEval(l.scoreCp ?? 0, l.mateIn),
+      summary:
+        idx === 0
+          ? `Engine #1 choice (${l.pvSan.slice(0, 4).join(' ')})`
+          : `Alternative #${idx + 1} (${l.pvSan.slice(0, 3).join(' ')})`,
+    }));
+
+  const validatedVariations: CoachValidatedVariation[] = [];
+  if (move.evalBefore.lines[0]?.pvSan.length) {
+    const check = validateVariationFromFen(move.fenBefore, move.evalBefore.lines[0].pvSan);
+    if (check.movesUci.length > 0) {
+      validatedVariations.push({
+        label: `Best Line (${check.movesSan[0]})`,
+        ...check,
+      });
+    }
+  }
+  if (move.cpLoss >= 50 && move.evalAfter.lines[0]?.pvSan.length) {
+    const check = validateVariationFromFen(move.fenAfter, move.evalAfter.lines[0].pvSan);
+    if (check.movesUci.length > 0) {
+      validatedVariations.push({
+        label: `Refutation after ${move.san}`,
+        ...check,
+      });
+    }
+  }
+
   return {
     headline,
     explanation: explanation.trim(),
@@ -58,6 +126,10 @@ export function buildEngineFallbackExplanation(
       (move.bestMoveSan !== move.san
         ? `Engine recommends ${move.bestMoveSan} (${bestLine}).`
         : `Maintains optimal piece coordination (${bestLine}).`),
+    opponentThreats,
+    positionalPlan,
+    candidateComparisons,
+    validatedVariations,
     suggestedFocus:
       move.phase === 'opening'
         ? 'Control the center, develop minor pieces before the queen, and castle early.'

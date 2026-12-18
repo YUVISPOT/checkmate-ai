@@ -458,5 +458,309 @@ test('gameInsights: classification order, game rating, phase insights, headline,
   assert.equal(getNextKeyMomentPly(moves, 20), 9);
 });
 
+test('pgn: supports custom FEN start, en passant, castling, promotion, draws, timeouts, resignations, incomplete games, and deduplication', async () => {
+  const { computeGameFingerprint } = await import('./pgn');
+
+  // Custom FEN + From Position + castling + en passant + promotion
+  const customPgn = `[Event "Custom End"]
+[Site "Local"]
+[Date "2026.01.10"]
+[White "White"]
+[Black "Black"]
+[Variant "From Position"]
+[FEN "r3k2r/pPppqppp/8/2P1p3/3P4/8/PPPP1PPP/R3K2R w KQkq - 0 1"]
+[Result "1-0"]
+
+1. b8=Q+ Rxb8 2. O-O *`;
+  const customParsed = parsePgnGame(customPgn);
+  assert.equal(customParsed.ok, true);
+  if (customParsed.ok) {
+    assert.equal(
+      customParsed.game.headers.startFen,
+      'r3k2r/pPppqppp/8/2P1p3/3P4/8/PPPP1PPP/R3K2R w KQkq - 0 1'
+    );
+    assert.equal(customParsed.game.moves[0].san, 'b8=Q+');
+    assert.equal(customParsed.game.moves[2].san, 'O-O');
+    assert.equal(customParsed.game.headers.result, '*');
+  }
+
+  // En passant + draw + resignation/timeout headers
+  const epPgn = `[Event "Casual"]
+[Date "2026.02.01"]
+[White "A"]
+[Black "B"]
+[Termination "White wins on time"]
+[Result "1-0"]
+
+1. e4 a6 2. e5 d5 3. exd6 1-0`;
+  const epParsed = parsePgnGame(epPgn);
+  assert.equal(epParsed.ok, true);
+  if (epParsed.ok) {
+    assert.equal(epParsed.game.moves[4].san, 'exd6');
+    assert.equal(epParsed.game.moves[4].isCapture, true);
+    assert.equal(epParsed.game.headers.termination, 'White wins on time');
+  }
+
+  const drawParsed = parsePgnGame(`[Result "1/2-1/2"]\n1. e4 e5 2. Nf3 Nc6 1/2-1/2`);
+  assert.equal(drawParsed.ok, true);
+  if (drawParsed.ok) {
+    assert.equal(drawParsed.game.headers.result, '1/2-1/2');
+    // Identical games from different sources produce identical fingerprint
+    const copy = parsePgnGame(`[Event "Mirror"]\n[Result "1/2-1/2"]\n1. e4 e5 2. Nf3 Nc6 1/2-1/2`);
+    assert.equal(copy.ok, true);
+    if (copy.ok) {
+      assert.equal(computeGameFingerprint(drawParsed.game), computeGameFingerprint(copy.game));
+    }
+  }
+
+  // Rejects Crazyhouse variant cleanly
+  const crazy = parsePgnGame(`[Variant "Crazyhouse"]\n1. e4 e5`);
+  assert.equal(crazy.ok, false);
+});
+
+test('tactics: detects 2-ply material sacrifice for Brilliant moves and back-rank weakness', async () => {
+  const { detectMaterialSacrifice } = await import('./tactics');
+
+  // Greek Gift sacrifice position: White plays Bxh7+ where Black Kxh7 recaptures on next ply
+  const fenBefore = 'r1bq1rk1/pppn1ppp/4pn2/3p4/1b1P4/2NBPN2/PPPB1PPP/R2QK2R w KQ - 0 8';
+  const cAfter = new Chess(fenBefore);
+  cAfter.move('Bxh7+');
+  const sac = detectMaterialSacrifice({
+    fenBefore,
+    fenAfter: cAfter.fen(),
+    moverColor: 'w',
+    playedUci: 'd3h7',
+    cpAfterMover: 210,
+    mateInAfterMover: null,
+    cpLoss: 0,
+  });
+  assert.equal(sac, true);
+
+  // Back rank weakness detected when White plays a move ignoring back-rank luft
+  const weakBefore = '3r2k1/5ppp/8/8/8/8/5PPP/4Q1K1 w - - 0 1';
+  const cWeak = new Chess(weakBefore);
+  cWeak.move('Qa5');
+  const motifs = detectTacticalMotifs({
+    fenBefore: weakBefore,
+    fenAfter: cWeak.fen(),
+    moverColor: 'w',
+    playedSan: 'Qa5',
+    bestMoveSan: 'h3',
+    playedUci: 'e1a5',
+    bestMoveUci: 'h2h3',
+    scoreCpBeforeMover: 350,
+    scoreCpAfterMover: -900,
+    mateInBefore: null,
+    mateInAfter: -1,
+  });
+  assert.ok(motifs.some((m) => m.type === 'Back Rank Weakness'));
+});
+
+test('puzzles: verifies multi-move Stockfish sequence, alternative solutions, ambiguity rejection, SM-2 repetition, and analytics', async () => {
+  const {
+    computePuzzleAnalytics,
+    isPuzzleDue,
+    recordPuzzleAttempt,
+    verifyPuzzleWithStockfish,
+  } = await import('./puzzles');
+
+  // Scholar's mate puzzle with 1. Qxf7#
+  const mateFen = 'r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 2 4';
+  const basePuzzle = {
+    id: 'p_test_1',
+    gameId: 'g1',
+    sourceLabel: 'Test Game',
+    moveNumber: 4,
+    ply: 7,
+    playerColor: 'w' as const,
+    fen: mateFen,
+    solutionUci: ['f3f7'],
+    solutionSan: ['Qxf7#'],
+    acceptedMovesUci: ['f3f7', 'c4f7'],
+    theme: 'Missed Checkmate' as const,
+    evalGainCp: 900,
+    mateIn: 1,
+    explanation: 'Mate on f7.',
+    hints: ['Check f7'],
+    status: 'unsolved' as const,
+    attempts: 0,
+    createdAt: 1000,
+  };
+
+  // Alternative move c4f7 accepted as valid alternative
+  const altCheck = validatePuzzleMove(
+    mateFen,
+    'c4',
+    'f7',
+    'q',
+    'f3f7',
+    basePuzzle.acceptedMovesUci
+  );
+  assert.equal(altCheck.isSolution, true);
+  assert.equal(altCheck.isAlternativeSolution, true);
+
+  // Multi-move verification & ambiguity detection via mock Stockfish analyzer
+  const verified = await verifyPuzzleWithStockfish(basePuzzle, async ({ fen }) => ({
+    fen,
+    depth: 22,
+    nodes: 50000,
+    nps: 500000,
+    bestMoveUci: 'f3f7',
+    bestMoveSan: 'Qxf7#',
+    scoreCp: 10000,
+    mateIn: 1,
+    lines: [
+      {
+        multipv: 1,
+        depth: 22,
+        nodes: 50000,
+        nps: 500000,
+        scoreCp: 10000,
+        mateIn: 1,
+        pvUci: ['f3f7'],
+        pvSan: ['Qxf7#'],
+      },
+      {
+        multipv: 2,
+        depth: 22,
+        nodes: 50000,
+        nps: 500000,
+        scoreCp: 120,
+        mateIn: null,
+        pvUci: ['g1e2'],
+        pvSan: ['Ne2'],
+      },
+    ],
+    engineName: 'Stockfish 19',
+    timestamp: 1,
+  }));
+  assert.equal(verified.valid, true);
+  assert.equal(verified.ambiguous, false);
+  assert.equal(verified.puzzle.verifiedDepth, 22);
+
+  // Ambiguous position: 3 co-equal +4.0 winning moves with no mate
+  const ambiguous = await verifyPuzzleWithStockfish(
+    { ...basePuzzle, mateIn: null, evalGainCp: 150 },
+    async ({ fen }) => ({
+      fen,
+      depth: 18,
+      nodes: 10000,
+      nps: 100000,
+      bestMoveUci: 'f3f7',
+      bestMoveSan: 'Qxf7+',
+      scoreCp: 420,
+      mateIn: null,
+      lines: [
+        { multipv: 1, depth: 18, nodes: 1, nps: 1, scoreCp: 420, mateIn: null, pvUci: ['f3f7'], pvSan: ['Qxf7+'] },
+        { multipv: 2, depth: 18, nodes: 1, nps: 1, scoreCp: 410, mateIn: null, pvUci: ['c4f7'], pvSan: ['Bxf7+'] },
+        { multipv: 3, depth: 18, nodes: 1, nps: 1, scoreCp: 400, mateIn: null, pvUci: ['d2d4'], pvSan: ['d4'] },
+      ],
+      engineName: 'Stockfish 19',
+      timestamp: 1,
+    })
+  );
+  assert.equal(ambiguous.ambiguous, true);
+  assert.equal(ambiguous.valid, false);
+
+  // Spaced repetition SM-2 scheduling and puzzle analytics
+  const now = 1_700_000_000_000;
+  let updated = recordPuzzleAttempt(basePuzzle, false, 18000, now);
+  assert.equal(updated.status, 'failed');
+  assert.equal(updated.failedCount, 1);
+  assert.equal(isPuzzleDue(updated, now + 5000), true);
+
+  updated = recordPuzzleAttempt(updated, true, 8000, now + 60000);
+  assert.equal(updated.status, 'solved');
+  assert.equal(updated.intervalDays, 1);
+  assert.equal(isPuzzleDue(updated, now + 120000), false);
+  assert.equal(isPuzzleDue(updated, now + 2 * 86400000), true);
+
+  const pAnalytics = computePuzzleAnalytics([updated]);
+  assert.equal(pAnalytics.totalAttempts, 2);
+  assert.equal(pAnalytics.successRatePct, 50);
+  assert.equal(pAnalytics.failedThemes.length, 1);
+  assert.equal(pAnalytics.failedThemes[0].theme, 'Missed Checkmate');
+});
+
+test('gameInsights & stats: builds full game review report and computes statistics strictly from analyzed games', async () => {
+  const { computeGameReviewReport } = await import('./gameInsights');
+  const { computePlayerStatistics } = await import('./stats');
+
+  const moves: AnalyzedMove[] = [
+    makeAnalyzedMove({ ply: 1, moveNumber: 1, color: 'w', phase: 'opening', classification: 'Book', winPctBefore: 52, winPctAfter: 52 }),
+    makeAnalyzedMove({ ply: 4, moveNumber: 2, color: 'b', phase: 'opening', classification: 'Inaccuracy', san: 'h6', bestMoveSan: 'Nc6', cpLoss: 65, winPctBefore: 48, winPctAfter: 41, winPctLoss: 7 }),
+    makeAnalyzedMove({ ply: 9, moveNumber: 5, color: 'w', phase: 'middlegame', classification: 'Great', san: 'Qh5', bestMoveSan: 'Qh5', cpLoss: 0, winPctBefore: 55, winPctAfter: 74, winPctLoss: 0 }),
+    makeAnalyzedMove({ ply: 12, moveNumber: 6, color: 'b', phase: 'middlegame', classification: 'Blunder', san: 'g6', bestMoveSan: 'Qe7', cpLoss: 390, winPctBefore: 35, winPctAfter: 8, winPctLoss: 27, evalAfter: { ...makeAnalyzedMove({}).evalAfter, scoreCp: 450 } }),
+    makeAnalyzedMove({ ply: 30, moveNumber: 15, color: 'b', phase: 'endgame', classification: 'Mistake', san: 'Kf8', bestMoveSan: 'Kd7', cpLoss: 150, winPctBefore: 25, winPctAfter: 12, winPctLoss: 13, evalAfter: { ...makeAnalyzedMove({}).evalAfter, scoreCp: 350 } }),
+  ];
+
+  const analysis: NonNullable<GameRecord['analysis']> = {
+    depth: 18,
+    multiPV: 3,
+    engineName: 'Stockfish 19 WASM',
+    whiteAccuracy: 94.5,
+    blackAccuracy: 62.0,
+    whiteAcpl: 12,
+    blackAcpl: 98,
+    opening: { eco: 'C50', name: 'Italian Game', bookPly: 2, departurePly: 3, firstInaccuracyPly: 4, alternatives: [] },
+    moves,
+    counts: {
+      white: { ...emptyCounts(), Book: 1, Great: 1 },
+      black: { ...emptyCounts(), Inaccuracy: 1, Blunder: 1, Mistake: 1 },
+    },
+  };
+
+  const report = computeGameReviewReport(analysis);
+  assert.equal(report.biggestBlunder?.ply, 12);
+  assert.equal(report.biggestMistake?.ply, 30);
+  assert.equal(report.bestMove?.ply, 9);
+  assert.equal(report.openingMistakes.length, 1);
+  assert.equal(report.middlegameWeaknesses.length, 1);
+  assert.equal(report.endgameMistakes.length, 1);
+
+  const analyzedGame: GameRecord = {
+    id: 'g_analyzed',
+    source: 'pgn',
+    pgn: '1. e4 e5 1-0',
+    playerPerspective: 'b',
+    headers: {
+      event: 'Test',
+      site: 'Local',
+      date: '2026-03-01',
+      white: 'Opponent',
+      black: 'Hero',
+      result: '0-1',
+      timeCategory: 'blitz',
+    },
+    moves: [],
+    importedAt: 1000,
+    analysis,
+  };
+
+  const unanalyzedGame: GameRecord = {
+    ...analyzedGame,
+    id: 'g_unanalyzed',
+    headers: { ...analyzedGame.headers, result: '1-0' },
+    importedAt: 2000,
+    analysis: undefined,
+  };
+
+  const stats = computePlayerStatistics([analyzedGame, unanalyzedGame]);
+  // Total imported is 2, analyzed is 1, and W/D/L reflects ONLY analyzedGame (0-1 for Black = 100% win)
+  assert.equal(stats.totalGames, 2);
+  assert.equal(stats.analyzedGames, 1);
+  assert.equal(stats.wins, 1);
+  assert.equal(stats.losses, 0);
+  assert.equal(stats.winPct, 100);
+  assert.equal(stats.blundersPer10Games, 10);
+  assert.equal(stats.mistakesPer10Games, 10);
+  assert.equal(stats.acplTrend.length, 1);
+  assert.equal(stats.improvementWindows.last20.sampleCount, 1);
+  assert.equal(stats.improvementWindows.last50.sampleCount, 1);
+  assert.equal(stats.improvementWindows.last100.sampleCount, 1);
+  assert.ok(stats.weaknesses.positionalWeaknesses.length >= 1);
+  assert.ok(stats.weaknesses.endgameWeaknesses.length >= 1);
+});
+
 
 

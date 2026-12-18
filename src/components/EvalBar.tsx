@@ -5,6 +5,7 @@ import type { PieceColor } from '../chess/types';
 interface EvalBarProps {
   scoreCpWhite: number;
   mateInWhite: number | null;
+  wdlWhite?: [number, number, number];
   orientation: PieceColor;
   heightClass?: string;
   isLive?: boolean;
@@ -13,13 +14,17 @@ interface EvalBarProps {
 export const EvalBar: React.FC<EvalBarProps> = ({
   scoreCpWhite,
   mateInWhite,
+  wdlWhite,
   orientation,
   heightClass = 'h-full',
   isLive = false,
 }) => {
-  const whitePct = evalToWinPercent(scoreCpWhite, mateInWhite);
+  const whitePct = evalToWinPercent(scoreCpWhite, mateInWhite, wdlWhite);
   const label = formatEval(scoreCpWhite, mateInWhite);
   const whiteAdvantage = mateInWhite !== null ? mateInWhite > 0 : scoreCpWhite >= 0;
+  const wdlTooltip = wdlWhite
+    ? ` | WDL W:${(wdlWhite[0] / 10).toFixed(0)}% D:${(wdlWhite[1] / 10).toFixed(0)}% L:${(wdlWhite[2] / 10).toFixed(0)}%`
+    : '';
 
   // When orientation is 'w', White is at bottom. When 'b', White is at top.
   const whiteHeight = `${Math.max(4, Math.min(96, whitePct))}%`;
@@ -28,7 +33,7 @@ export const EvalBar: React.FC<EvalBarProps> = ({
     <div
       className={`relative flex w-8 shrink-0 flex-col overflow-hidden rounded border border-[#272f36] bg-[#1a1f24] select-none ${heightClass}`}
       aria-label={`Engine evaluation ${label}`}
-      title={`Evaluation: ${label}`}
+      title={`Evaluation: ${label}${wdlTooltip}`}
     >
       {orientation === 'w' ? (
         <>

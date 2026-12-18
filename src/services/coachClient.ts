@@ -19,12 +19,14 @@ export async function requestCoachExplanation(params: {
   level: CoachLevel;
   question?: string;
   openingName?: string;
+  recurringMistakes?: string[];
   preferEngineOnly?: boolean;
 }): Promise<CoachExplanationResponse> {
-  const { move, level, question, openingName, preferEngineOnly } = params;
+  const { move, level, question, openingName, recurringMistakes, preferEngineOnly } = params;
+  const fallback = buildEngineFallbackExplanation(move, level, question);
 
   if (preferEngineOnly) {
-    return buildEngineFallbackExplanation(move, level, question);
+    return fallback;
   }
 
   try {
@@ -33,12 +35,15 @@ export async function requestCoachExplanation(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         fen: move.fenBefore,
+        fenAfter: move.fenAfter,
         playedSan: move.san,
         bestMoveSan: move.bestMoveSan,
         classification: move.classification,
         cpBefore: move.cpBefore,
         cpAfter: move.cpAfter,
         cpLoss: move.cpLoss,
+        wdlBefore: move.wdlBefore,
+        wdlAfter: move.wdlAfter,
         phase: move.phase,
         materialDiff: move.materialBefore.diff,
         topLines: move.evalBefore.lines.slice(0, 3).map((l) => ({
@@ -46,10 +51,12 @@ export async function requestCoachExplanation(params: {
           scoreCp: l.scoreCp,
           mateIn: l.mateIn,
         })),
+        opponentReplyLine: move.evalAfter.lines[0]?.pvSan.slice(0, 5) || [],
         tacticalMotifs: move.tacticalMotifs.map((m) => ({
           type: m.type,
           description: m.description,
         })),
+        recurringMistakes,
         level,
         question,
         openingName,
@@ -57,26 +64,30 @@ export async function requestCoachExplanation(params: {
     });
 
     if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      const fallback = buildEngineFallbackExplanation(move, level, question);
       return {
         ...fallback,
-        warning:
-          errData.error ||
-          `AI Coach unavailable (${res.status}). Showing deterministic Stockfish explanation.`,
+        source: 'engine-fallback',
       };
     }
 
     const data = (await res.json()) as CoachExplanationResponse;
     return {
+      ...fallback,
       ...data,
+      candidateComparisons:
+        data.candidateComparisons && data.candidateComparisons.length > 0
+          ? data.candidateComparisons
+          : fallback.candidateComparisons,
+      validatedVariations:
+        data.validatedVariations && data.validatedVariations.length > 0
+          ? data.validatedVariations
+          : fallback.validatedVariations,
       source: 'gemini',
     };
   } catch {
-    const fallback = buildEngineFallbackExplanation(move, level, question);
     return {
       ...fallback,
-      warning: 'Offline or server unreachable. Showing deterministic Stockfish explanation.',
+      source: 'engine-fallback',
     };
   }
 }
@@ -97,10 +108,8 @@ export async function requestTrainingPlan(
     });
 
     if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
       return {
         plan: buildEngineFallbackTrainingPlan(stats),
-        warning: errData.error || 'AI training plan unavailable. Generated engine-based plan instead.',
       };
     }
 
@@ -109,7 +118,6 @@ export async function requestTrainingPlan(
   } catch {
     return {
       plan: buildEngineFallbackTrainingPlan(stats),
-      warning: 'Could not reach server. Generated engine-based training plan.',
     };
   }
 }
@@ -171,11 +179,7 @@ export async function requestGameLesson(params: {
     });
 
     if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      return {
-        ...fallback,
-        warning: errData.error || 'AI lesson unavailable. Showing deterministic Stockfish lesson.',
-      };
+      return fallback;
     }
 
     const data = (await res.json()) as GameLessonResponse;
@@ -184,9 +188,6 @@ export async function requestGameLesson(params: {
       source: 'gemini',
     };
   } catch {
-    return {
-      ...fallback,
-      warning: 'Could not reach server. Showing deterministic Stockfish lesson.',
-    };
+    return fallback;
   }
 }

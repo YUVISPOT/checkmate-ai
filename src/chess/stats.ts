@@ -26,8 +26,28 @@ export interface TimelinePoint {
   acpl: number;
 }
 
+export interface ImprovementWindowSummary {
+  windowSize: 20 | 50 | 100;
+  sampleCount: number;
+  avgAccuracy: number;
+  avgAcpl: number;
+  blundersPer10: number;
+  winPct: number;
+  accuracyDelta: number | null;
+  acplDelta: number | null;
+  trend: 'improving' | 'stable' | 'declining' | 'insufficient';
+}
+
+export interface WeaknessCategoryItem {
+  name: string;
+  count: number;
+  description: string;
+}
+
 export interface WeaknessSummary {
-  tacticalWeaknesses: Array<{ name: string; count: number; description: string }>;
+  tacticalWeaknesses: WeaknessCategoryItem[];
+  positionalWeaknesses: WeaknessCategoryItem[];
+  endgameWeaknesses: WeaknessCategoryItem[];
   positionalIssues: number;
   endgameIssues: number;
   openingIssues: number;
@@ -48,6 +68,9 @@ export interface PlayerStatistics {
   blundersPerGame: number;
   mistakesPerGame: number;
   inaccuraciesPerGame: number;
+  blundersPer10Games: number;
+  mistakesPer10Games: number;
+  inaccuraciesPer10Games: number;
   whiteStats: { games: number; winPct: number; avgAccuracy: number };
   blackStats: { games: number; winPct: number; avgAccuracy: number };
   bestOpening: OpeningStatRow | null;
@@ -55,6 +78,12 @@ export interface PlayerStatistics {
   openings: OpeningStatRow[];
   timeControls: TimeControlStatRow[];
   timeline: TimelinePoint[];
+  acplTrend: Array<{ index: number; date: string; acpl: number; label: string }>;
+  improvementWindows: {
+    last20: ImprovementWindowSummary;
+    last50: ImprovementWindowSummary;
+    last100: ImprovementWindowSummary;
+  };
   weaknesses: WeaknessSummary;
   classificationTotals: Record<MoveClassification, number>;
 }
@@ -82,9 +111,95 @@ function getOutcomeForColor(
   return 'unknown';
 }
 
+function summarizeSlice(games: GameRecord[]): {
+  avgAccuracy: number;
+  avgAcpl: number;
+  blundersPer10: number;
+  winPct: number;
+} {
+  if (games.length === 0) {
+    return { avgAccuracy: 0, avgAcpl: 0, blundersPer10: 0, winPct: 0 };
+  }
+  let accSum = 0;
+  let acplSum = 0;
+  let blunders = 0;
+  let finished = 0;
+  let scorePts = 0;
+
+  for (const g of games) {
+    const analysis = g.analysis!;
+    const side = g.playerPerspective;
+    accSum += side === 'w' ? analysis.whiteAccuracy : analysis.blackAccuracy;
+    acplSum += side === 'w' ? analysis.whiteAcpl : analysis.blackAcpl;
+    blunders += side === 'w' ? analysis.counts.white.Blunder : analysis.counts.black.Blunder;
+    const outcome = getOutcomeForColor(g.headers.result, side);
+    if (outcome !== 'unknown') {
+      finished++;
+      if (outcome === 'win') scorePts += 1;
+      else if (outcome === 'draw') scorePts += 0.5;
+    }
+  }
+
+  return {
+    avgAccuracy: Number((accSum / games.length).toFixed(1)),
+    avgAcpl: Math.round(acplSum / games.length),
+    blundersPer10: Number(((blunders / games.length) * 10).toFixed(1)),
+    winPct: finished > 0 ? Math.round((scorePts / finished) * 100) : 0,
+  };
+}
+
+function computeImprovementWindow(
+  analyzed: GameRecord[],
+  windowSize: 20 | 50 | 100
+): ImprovementWindowSummary {
+  const recent = analyzed.slice(-windowSize);
+  const currentStats = summarizeSlice(recent);
+
+  let baselineSlice: GameRecord[] = [];
+  let comparisonSlice: GameRecord[] = recent;
+
+  if (analyzed.length > windowSize) {
+    baselineSlice = analyzed.slice(Math.max(0, analyzed.length - windowSize * 2), analyzed.length - windowSize);
+  } else if (recent.length >= 4) {
+    const mid = Math.floor(recent.length / 2);
+    baselineSlice = recent.slice(0, mid);
+    comparisonSlice = recent.slice(mid);
+  }
+
+  let accuracyDelta: number | null = null;
+  let acplDelta: number | null = null;
+  let trend: ImprovementWindowSummary['trend'] = 'insufficient';
+
+  if (baselineSlice.length >= 2 && comparisonSlice.length >= 2) {
+    const prev = summarizeSlice(baselineSlice);
+    const curr = summarizeSlice(comparisonSlice);
+    accuracyDelta = Number((curr.avgAccuracy - prev.avgAccuracy).toFixed(1));
+    acplDelta = Math.round(curr.avgAcpl - prev.avgAcpl);
+
+    if (accuracyDelta >= 1.0 || acplDelta <= -4) trend = 'improving';
+    else if (accuracyDelta <= -1.0 || acplDelta >= 4) trend = 'declining';
+    else trend = 'stable';
+  }
+
+  return {
+    windowSize,
+    sampleCount: recent.length,
+    avgAccuracy: currentStats.avgAccuracy,
+    avgAcpl: currentStats.avgAcpl,
+    blundersPer10: currentStats.blundersPer10,
+    winPct: currentStats.winPct,
+    accuracyDelta,
+    acplDelta,
+    trend,
+  };
+}
+
 export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
   const totalGames = games.length;
-  const analyzed = games.filter((g) => Boolean(g.analysis)).sort((a, b) => a.importedAt - b.importedAt);
+  // Strictly compute all statistics from Stockfish-analyzed games only
+  const analyzed = games
+    .filter((g) => Boolean(g.analysis))
+    .sort((a, b) => a.importedAt - b.importedAt);
 
   let wins = 0;
   let losses = 0;
@@ -109,9 +224,11 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     string,
     { eco: string; name: string; games: number; wins: number; draws: number; losses: number; accSum: number }
   >();
-  const tcMap = new Map<string, { games: number; wins: number; accSum: number }>();
+  const tcMap = new Map<string, { games: number; wins: number; draws: number; accSum: number }>();
   const classificationTotals = { ...EMPTY_COUNTS };
   const motifCounts = new Map<string, number>();
+  const positionalCounts = new Map<string, number>();
+  const endgameCounts = new Map<string, number>();
 
   let openingIssues = 0;
   let middlegameIssues = 0;
@@ -120,16 +237,6 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
 
   const timeline: TimelinePoint[] = [];
 
-  for (const g of games) {
-    const outcome = getOutcomeForColor(g.headers.result, g.playerPerspective);
-    if (outcome !== 'unknown') {
-      finishedGames++;
-      if (outcome === 'win') wins++;
-      else if (outcome === 'loss') losses++;
-      else draws++;
-    }
-  }
-
   analyzed.forEach((g, idx) => {
     const analysis = g.analysis!;
     const side = g.playerPerspective;
@@ -137,6 +244,13 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     const acpl = side === 'w' ? analysis.whiteAcpl : analysis.blackAcpl;
     const counts = side === 'w' ? analysis.counts.white : analysis.counts.black;
     const outcome = getOutcomeForColor(g.headers.result, side);
+
+    if (outcome !== 'unknown') {
+      finishedGames++;
+      if (outcome === 'win') wins++;
+      else if (outcome === 'loss') losses++;
+      else draws++;
+    }
 
     accSum += acc;
     acplSum += acpl;
@@ -178,10 +292,11 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
 
     // Time control breakdown
     const tc = g.headers.timeCategory || 'unknown';
-    const tcEntry = tcMap.get(tc) || { games: 0, wins: 0, accSum: 0 };
+    const tcEntry = tcMap.get(tc) || { games: 0, wins: 0, draws: 0, accSum: 0 };
     tcEntry.games++;
     tcEntry.accSum += acc;
     if (outcome === 'win') tcEntry.wins++;
+    else if (outcome === 'draw') tcEntry.draws++;
     tcMap.set(tc, tcEntry);
 
     // Weaknesses by phase & motif
@@ -198,8 +313,35 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
       else if (m.phase === 'middlegame') middlegameIssues++;
       else endgameIssues++;
 
+      if (m.phase === 'endgame') {
+        const endKey =
+          m.classification === 'Missed Win'
+            ? 'Missed Endgame Conversion'
+            : m.classification === 'Blunder'
+              ? 'Endgame Blunders'
+              : 'Endgame Technique Slip';
+        endgameCounts.set(endKey, (endgameCounts.get(endKey) || 0) + 1);
+      }
+
       if (m.tacticalMotifs.length === 0) {
         positionalIssues++;
+        if (m.phase === 'opening') {
+          positionalCounts.set(
+            'Opening Strategy Drift',
+            (positionalCounts.get('Opening Strategy Drift') || 0) + 1
+          );
+        } else if (m.phase === 'middlegame') {
+          const posKey =
+            m.classification === 'Inaccuracy'
+              ? 'Middlegame Positional Inaccuracy'
+              : 'Middlegame Strategic Slip';
+          positionalCounts.set(posKey, (positionalCounts.get(posKey) || 0) + 1);
+        } else {
+          positionalCounts.set(
+            'Endgame Positional Misjudgment',
+            (positionalCounts.get('Endgame Positional Misjudgment') || 0) + 1
+          );
+        }
       } else {
         for (const motif of m.tacticalMotifs) {
           motifCounts.set(motif.type, (motifCounts.get(motif.type) || 0) + 1);
@@ -236,7 +378,7 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
   const timeControls: TimeControlStatRow[] = Array.from(tcMap.entries()).map(([category, tc]) => ({
     category: category.charAt(0).toUpperCase() + category.slice(1),
     games: tc.games,
-    winRate: tc.games > 0 ? Math.round((tc.wins / tc.games) * 100) : 0,
+    winRate: tc.games > 0 ? Math.round(((tc.wins + tc.draws * 0.5) / tc.games) * 100) : 0,
     avgAccuracy: tc.games > 0 ? Number((tc.accSum / tc.games).toFixed(1)) : 0,
   }));
 
@@ -248,16 +390,46 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     'Checkmate Threat': 'Overlooking mating nets around the king.',
     'Missed Mate': 'Missing forced checkmate sequences in winning positions.',
     Skewer: 'Allowing long-range sliders to skewer high-value pieces.',
+    'Back Rank Weakness': 'Leaving back-rank mate threats unaddressed without luft or guard.',
   };
 
-  const tacticalWeaknesses = Array.from(motifCounts.entries())
+  const POSITIONAL_DESCRIPTIONS: Record<string, string> = {
+    'Opening Strategy Drift': 'Suboptimal development, pawn breaks, or king-safety timing in the opening.',
+    'Middlegame Positional Inaccuracy': 'Minor piece-placement, square-control, or pawn-structure slips.',
+    'Middlegame Strategic Slip': 'Significant strategic concessions without an immediate tactical refutation.',
+    'Endgame Positional Misjudgment': 'King activity, opposition, or pawn-structure errors in the endgame.',
+  };
+
+  const ENDGAME_DESCRIPTIONS: Record<string, string> = {
+    'Endgame Blunders': 'Decisive evaluation drops with few pieces left on the board.',
+    'Missed Endgame Conversion': 'Letting a clearly winning endgame slip into a draw or loss.',
+    'Endgame Technique Slip': 'Suboptimal king activation, rook placement, or pawn pushes.',
+  };
+
+  const tacticalWeaknesses: WeaknessCategoryItem[] = Array.from(motifCounts.entries())
     .map(([name, count]) => ({
       name,
       count,
       description: MOTIF_DESCRIPTIONS[name] || 'Recurring tactical oversight in analyzed games.',
     }))
     .sort((a, b) => b.count - a.count)
-    .slice(0, 5);
+    .slice(0, 6);
+
+  const positionalWeaknesses: WeaknessCategoryItem[] = Array.from(positionalCounts.entries())
+    .map(([name, count]) => ({
+      name,
+      count,
+      description: POSITIONAL_DESCRIPTIONS[name] || 'Positional concession detected by Stockfish evaluation.',
+    }))
+    .sort((a, b) => b.count - a.count);
+
+  const endgameWeaknesses: WeaknessCategoryItem[] = Array.from(endgameCounts.entries())
+    .map(([name, count]) => ({
+      name,
+      count,
+      description: ENDGAME_DESCRIPTIONS[name] || 'Endgame error detected in Stockfish review.',
+    }))
+    .sort((a, b) => b.count - a.count);
 
   const n = analyzed.length;
   return {
@@ -274,6 +446,9 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     blundersPerGame: n > 0 ? Number((blunders / n).toFixed(2)) : 0,
     mistakesPerGame: n > 0 ? Number((mistakes / n).toFixed(2)) : 0,
     inaccuraciesPerGame: n > 0 ? Number((inaccuracies / n).toFixed(2)) : 0,
+    blundersPer10Games: n > 0 ? Number(((blunders / n) * 10).toFixed(1)) : 0,
+    mistakesPer10Games: n > 0 ? Number(((mistakes / n) * 10).toFixed(1)) : 0,
+    inaccuraciesPer10Games: n > 0 ? Number(((inaccuracies / n) * 10).toFixed(1)) : 0,
     whiteStats: {
       games: whiteGames,
       winPct: whiteGames > 0 ? Math.round((whiteWins / whiteGames) * 100) : 0,
@@ -289,8 +464,21 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     openings,
     timeControls,
     timeline,
+    acplTrend: timeline.map((t) => ({
+      index: t.index,
+      date: t.date,
+      acpl: t.acpl,
+      label: t.label,
+    })),
+    improvementWindows: {
+      last20: computeImprovementWindow(analyzed, 20),
+      last50: computeImprovementWindow(analyzed, 50),
+      last100: computeImprovementWindow(analyzed, 100),
+    },
     weaknesses: {
       tacticalWeaknesses,
+      positionalWeaknesses,
+      endgameWeaknesses,
       positionalIssues,
       endgameIssues,
       openingIssues,

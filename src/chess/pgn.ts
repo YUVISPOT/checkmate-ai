@@ -11,6 +11,8 @@ export interface ParsedPgnError {
   error: string;
 }
 
+const STANDARD_START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
 export function categorizeTimeControl(tc?: string): GameHeaders['timeCategory'] {
   if (!tc || tc === '-' || tc === '?') return 'unknown';
   if (tc.includes('/')) return 'correspondence';
@@ -29,27 +31,59 @@ export function splitMultiPgn(rawText: string): string[] {
   const normalized = rawText.replace(/\r\n/g, '\n').trim();
   if (!normalized) return [];
 
-  // Split whenever a new [Event "..."] tag starts after a blank line or move text
   const chunks: string[] = [];
   const lines = normalized.split('\n');
   let current: string[] = [];
   let seenMoves = false;
+  let lastMoveLineEndedGame = false;
+
+  const isHeaderLine = (trimmed: string) => /^\[[A-Za-z0-9_]+\s+"[^"]*"\]$/.test(trimmed);
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed.startsWith('[Event ') && seenMoves && current.length > 0) {
+
+    if (trimmed && isHeaderLine(trimmed) && seenMoves && current.length > 0) {
       chunks.push(current.join('\n').trim());
       current = [line];
       seenMoves = false;
-    } else {
+      lastMoveLineEndedGame = false;
+      continue;
+    }
+
+    if (trimmed === '' && lastMoveLineEndedGame) {
+      // Wait for next non-empty line; handled below if headerless game starts with 1.
       current.push(line);
-      if (trimmed && !trimmed.startsWith('[')) {
-        seenMoves = true;
+      continue;
+    }
+
+    // Handle headerless multi-game PGNs where a new "1." starts after a completed game's result
+    if (
+      seenMoves &&
+      lastMoveLineEndedGame &&
+      current.some((l) => l.trim() === '') &&
+      /^1\.(\s|\.)/.test(trimmed)
+    ) {
+      chunks.push(current.join('\n').trim());
+      current = [line];
+      seenMoves = true;
+      lastMoveLineEndedGame = /(1-0|0-1|1\/2-1\/2|\*)\s*$/.test(trimmed);
+      continue;
+    }
+
+    current.push(line);
+    if (trimmed && !isHeaderLine(trimmed) && !trimmed.startsWith('%')) {
+      seenMoves = true;
+      if (/(1-0|0-1|1\/2-1\/2|\*)\s*$/.test(trimmed)) {
+        lastMoveLineEndedGame = true;
+      } else {
+        lastMoveLineEndedGame = false;
       }
     }
   }
+
   if (current.length > 0) {
-    chunks.push(current.join('\n').trim());
+    const joined = current.join('\n').trim();
+    if (joined) chunks.push(joined);
   }
   return chunks.filter(Boolean);
 }
@@ -68,13 +102,34 @@ export function parsePgnGame(
     return { ok: false, error: 'PGN text is empty. Paste valid chess notation or upload a .pgn file.' };
   }
 
-  // Detect unsupported variants early
+  // Detect unsupported variants early (allow Standard and From Position with valid standard FEN)
   const variantMatch = trimmed.match(/\[Variant\s+"([^"]+)"\]/i);
-  if (variantMatch && !/^standard$/i.test(variantMatch[1])) {
+  if (variantMatch && !/^(standard|from position)$/i.test(variantMatch[1].trim())) {
     return {
       ok: false,
       error: `Variant "${variantMatch[1]}" is not supported. Checkmate AI analyzes Standard Chess games only (Chess960 and variants are unsupported).`,
     };
+  }
+
+  // Extract explicit FEN if present to validate against non-standard X-FEN / Shredder-FEN castling
+  const fenTagMatch = trimmed.match(/\[FEN\s+"([^"]+)"\]/i);
+  const declaredFen = fenTagMatch?.[1]?.trim();
+  if (declaredFen) {
+    const castlingField = declaredFen.split(/\s+/)[2] || '-';
+    if (castlingField !== '-' && !/^[KQkq]+$/.test(castlingField)) {
+      return {
+        ok: false,
+        error: `Non-standard castling flags "${castlingField}" in FEN indicate Chess960/Shredder-FEN, which is unsupported.`,
+      };
+    }
+    try {
+      new Chess(declaredFen);
+    } catch {
+      return {
+        ok: false,
+        error: `Invalid starting FEN "${declaredFen}". Verify piece placement, turn, castling rights, and kings.`,
+      };
+    }
   }
 
   const chess = new Chess();
@@ -97,6 +152,11 @@ export function parsePgnGame(
   }
 
   const rawHeaders = chess.getHeaders();
+  const effectiveStartFen = rawHeaders.FEN?.trim() || declaredFen;
+  const hasCustomStartFen = Boolean(
+    effectiveStartFen && effectiveStartFen !== STANDARD_START_FEN
+  );
+
   const resultRaw = rawHeaders.Result;
   const result: GameHeaders['result'] =
     resultRaw === '1-0' || resultRaw === '0-1' || resultRaw === '1/2-1/2' ? resultRaw : '*';
@@ -121,8 +181,9 @@ export function parsePgnGame(
     timeCategory: categorizeTimeControl(timeControl),
     eco: rawHeaders.ECO,
     opening: rawHeaders.Opening,
-    url: rawHeaders.Link || rawHeaders.Site?.startsWith('http') ? rawHeaders.Link || rawHeaders.Site : undefined,
+    url: rawHeaders.Link || (rawHeaders.Site?.startsWith('http') ? rawHeaders.Site : undefined),
     variant: variantMatch?.[1],
+    startFen: hasCustomStartFen ? effectiveStartFen : undefined,
   };
 
   let playerPerspective: PieceColor = options?.perspective || 'w';
@@ -133,7 +194,7 @@ export function parsePgnGame(
   }
 
   const moves: GameRecord['moves'] = [];
-  const replay = new Chess();
+  const replay = effectiveStartFen ? new Chess(effectiveStartFen) : new Chess();
   for (let i = 0; i < history.length; i++) {
     const m = history[i];
     const fenBefore = replay.fen();
@@ -170,6 +231,28 @@ export function parsePgnGame(
       moves,
     },
   };
+}
+
+/**
+ * Computes a deterministic fingerprint for duplicate detection across Chess.com,
+ * Lichess, and repeated PGN file/paste imports.
+ */
+export function computeGameFingerprint(game: Pick<GameRecord, 'headers' | 'moves'>): string {
+  if (game.headers.url) {
+    return `url:${game.headers.url.trim().toLowerCase()}`;
+  }
+  const firstMoves = game.moves.slice(0, 12).map((m) => m.uci).join(',');
+  const lastMove = game.moves[game.moves.length - 1]?.uci || '';
+  return [
+    game.headers.white.trim().toLowerCase(),
+    game.headers.black.trim().toLowerCase(),
+    game.headers.date.trim(),
+    game.headers.result,
+    game.headers.startFen || '',
+    String(game.moves.length),
+    firstMoves,
+    lastMove,
+  ].join('|');
 }
 
 export const SAMPLE_PGNS: Array<{ label: string; description: string; pgn: string }> = [

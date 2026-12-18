@@ -1,5 +1,5 @@
 import { Chess, type PieceSymbol, type Square } from 'chess.js';
-import type { EngineLine } from '../chess/types';
+import type { EngineLine, PieceColor } from '../chess/types';
 
 export interface ParsedUciInfo {
   depth: number;
@@ -32,10 +32,20 @@ export function pvUciToSan(fen: string, pvUci: string[], maxMoves = 8): string[]
   return result;
 }
 
+export function normalizeWdlForColor(
+  wdlWhite: [number, number, number] | undefined,
+  color: PieceColor
+): [number, number, number] | undefined {
+  if (!wdlWhite) return undefined;
+  return color === 'w' ? wdlWhite : [wdlWhite[2], wdlWhite[1], wdlWhite[0]];
+}
+
 export function parseUciInfoLine(line: string, fenTurn: 'w' | 'b'): ParsedUciInfo | null {
   if (!line.startsWith('info ')) return null;
-  // Ignore currmove/string-only status lines without score or pv
-  if (!line.includes(' score ') || !line.includes(' pv ')) return null;
+  // Ignore currmove/string-only status lines without score
+  if (!line.includes(' score ')) return null;
+  const isMateZeroLine = /\bscore mate 0\b/.test(line);
+  if (!line.includes(' pv ') && !isMateZeroLine) return null;
 
   const tokens = line.trim().split(/\s+/);
   let depth = 0;
@@ -68,7 +78,7 @@ export function parseUciInfoLine(line: string, fenTurn: 'w' | 'b'): ParsedUciInf
         rawCp = val;
         i += 2;
       } else if (kind === 'mate' && Number.isFinite(val)) {
-        rawMate = val;
+        rawMate = val === 0 ? -1 : val;
         i += 2;
       }
       if (tokens[i + 1] === 'lowerbound' || tokens[i + 1] === 'upperbound') {
@@ -79,7 +89,7 @@ export function parseUciInfoLine(line: string, fenTurn: 'w' | 'b'): ParsedUciInf
       const w = Number(tokens[i + 1]);
       const d = Number(tokens[i + 2]);
       const l = Number(tokens[i + 3]);
-      if (Number.isFinite(w) && Number.isFinite(d) && Number.isFinite(l)) {
+      if (Number.isFinite(w) && Number.isFinite(d) && Number.isFinite(l) && w >= 0 && d >= 0 && l >= 0) {
         wdlRaw = [w, d, l];
       }
       i += 3;
@@ -89,7 +99,7 @@ export function parseUciInfoLine(line: string, fenTurn: 'w' | 'b'): ParsedUciInf
     }
   }
 
-  if (depth <= 0 || pvUci.length === 0) return null;
+  if (depth <= 0 || (pvUci.length === 0 && !isMateZeroLine)) return null;
 
   const sign = fenTurn === 'w' ? 1 : -1;
   const scoreCpWhite = rawCp !== null ? rawCp * sign : null;

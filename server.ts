@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import { Chess } from 'chess.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
+const GEMINI_TIMEOUT_MS = 22_000;
 
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -47,6 +48,100 @@ function getTtsAiClient(): GoogleGenAI | null {
   return cachedTtsClient;
 }
 
+/**
+ * Sliding-window per-IP rate limiter to protect Express routes and Gemini quota.
+ */
+function createRateLimiter(opts: { windowMs: number; maxRequests: number }) {
+  const buckets = new Map<string, number[]>();
+
+  // Prune stale IP buckets every 5 minutes
+  const cleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - opts.windowMs;
+    for (const [ip, timestamps] of buckets.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) buckets.delete(ip);
+      else buckets.set(ip, fresh);
+    }
+  }, 5 * 60_000);
+  cleanupTimer.unref?.();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - opts.windowMs;
+    const history = (buckets.get(ip) || []).filter((t) => t > cutoff);
+
+    if (history.length >= opts.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((history[0] + opts.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSec}s before trying again.`,
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+
+    history.push(now);
+    buckets.set(ip, history);
+    next();
+  };
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('AI_TIMEOUT'));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function sanitizeGeminiError(err: unknown, fallbackLabel: string): { status: number; error: string; code: string } {
+  const raw = err instanceof Error ? err.message : '';
+  if (raw === 'AI_TIMEOUT') {
+    return {
+      status: 504,
+      error: 'AI Coach timed out. Deterministic Stockfish explanation remains available.',
+      code: 'AI_TIMEOUT',
+    };
+  }
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      error: 'AI Coach quota limit reached. Please wait briefly or use Engine-only mode.',
+      code: 'QUOTA_EXCEEDED',
+    };
+  }
+  if (raw.includes('403') || raw.includes('PERMISSION_DENIED')) {
+    return {
+      status: 403,
+      error: 'AI service permission denied. Engine-based coaching remains available.',
+      code: 'GEMINI_PERMISSION_DENIED',
+    };
+  }
+  if (raw.includes('API_KEY_INVALID') || raw.includes('API key not valid')) {
+    return {
+      status: 400,
+      error: 'Configured Gemini API key was rejected. Engine-based coaching remains available.',
+      code: 'API_KEY_INVALID',
+    };
+  }
+  return {
+    status: 502,
+    error: `${fallbackLabel} Engine-based coaching remains available.`,
+    code: 'GEMINI_ERROR',
+  };
+}
+
 const COACH_VOICE_MAP: Record<string, 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr'> = {
   maya: 'Kore',
   mateo: 'Puck',
@@ -71,6 +166,7 @@ function validateMentionedMoves(fen: string, candidates: string[]): string[] {
     const chess = new Chess(fen);
     const legalSan = new Set(chess.moves());
     for (const m of candidates) {
+      if (typeof m !== 'string') continue;
       const cleaned = m.replace(/^\d+\.+\s*/, '').trim();
       if (legalSan.has(cleaned) && !valid.includes(cleaned)) {
         valid.push(cleaned);
@@ -82,16 +178,44 @@ function validateMentionedMoves(fen: string, candidates: string[]): string[] {
   return valid;
 }
 
+function validateVariationLine(
+  startFen: string,
+  rawMoves: string[]
+): { movesSan: string[]; movesUci: string[] } {
+  const movesSan: string[] = [];
+  const movesUci: string[] = [];
+  try {
+    const chess = new Chess(startFen);
+    for (const raw of rawMoves.slice(0, 8)) {
+      if (typeof raw !== 'string') break;
+      const cleaned = raw.replace(/^\d+\.+\s*/, '').trim();
+      if (!cleaned) break;
+      const moveRes = chess.move(cleaned);
+      if (!moveRes) break;
+      movesSan.push(moveRes.san);
+      movesUci.push(`${moveRes.from}${moveRes.to}${moveRes.promotion || ''}`);
+    }
+  } catch {
+    return { movesSan: [], movesUci: [] };
+  }
+  return { movesSan, movesUci };
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '512kb' }));
+
+  const coachLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+  const ttsLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 40 });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const ai = getAiClient();
     res.json({ ok: true, aiConfigured: Boolean(ai) });
   });
 
-  app.post('/api/coach/speak', async (req: Request, res: Response) => {
+  app.post('/api/coach/speak', ttsLimiter, async (req: Request, res: Response) => {
     const ttsAi = getTtsAiClient();
     if (!ttsAi) {
       res.status(503).json({
@@ -122,30 +246,33 @@ async function startServer() {
     const style = MOOD_STYLE_MAP[body.mood || 'neutral'] || MOOD_STYLE_MAP.neutral;
 
     try {
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: spokenText,
-                speechMetadata: {
-                  style,
+      const response = await withTimeout(
+        ttsAi.models.generateContent({
+          model: 'gemini-3.8-flash-lite-tts',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: spokenText,
+                  speechMetadata: {
+                    style,
+                  },
                 },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
               },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
             },
           },
-        },
-      });
+        }),
+        GEMINI_TIMEOUT_MS
+      );
 
       const audioPart = response.candidates?.[0]?.content?.parts?.find(
         (part) => part.inlineData?.data
@@ -166,23 +293,12 @@ async function startServer() {
         voiceName,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini TTS request failed.';
-      const status =
-        msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
-          ? 429
-          : msg.includes('403') || msg.includes('PERMISSION_DENIED')
-            ? 403
-            : msg.includes('400') || msg.includes('API_KEY_INVALID')
-              ? 400
-              : 502;
-      res.status(status).json({
-        error: msg,
-        code: status === 429 ? 'QUOTA_EXCEEDED' : 'GEMINI_TTS_ERROR',
-      });
+      const safe = sanitizeGeminiError(err, 'Voice narration service failed.');
+      res.status(safe.status).json({ error: safe.error, code: safe.code });
     }
   });
 
-  app.post('/api/coach/explain', async (req: Request, res: Response) => {
+  app.post('/api/coach/explain', coachLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
@@ -194,22 +310,27 @@ async function startServer() {
 
     const body = req.body as {
       fen?: string;
+      fenAfter?: string;
       playedSan?: string;
       bestMoveSan?: string;
       classification?: string;
       cpBefore?: number;
       cpAfter?: number;
       cpLoss?: number;
+      wdlBefore?: [number, number, number];
+      wdlAfter?: [number, number, number];
       phase?: string;
       materialDiff?: number;
       topLines?: Array<{ pvSan: string[]; scoreCp: number | null; mateIn: number | null }>;
+      opponentReplyLine?: string[];
       tacticalMotifs?: Array<{ type: string; description: string }>;
+      recurringMistakes?: string[];
       level?: string;
       question?: string;
       openingName?: string;
     };
 
-    if (!body?.fen || typeof body.fen !== 'string') {
+    if (!body?.fen || typeof body.fen !== 'string' || body.fen.length > 140) {
       res.status(400).json({ error: 'Valid FEN position is required.' });
       return;
     }
@@ -224,112 +345,183 @@ async function startServer() {
 
     const level =
       body.level === 'beginner' || body.level === 'advanced' ? body.level : 'intermediate';
-    const legalMovesList = chess.moves().slice(0, 30).join(', ');
-    const linesText = (body.topLines || [])
+    const legalMovesList = chess.moves().slice(0, 35).join(', ');
+    const safeQuestion =
+      typeof body.question === 'string' ? body.question.trim().slice(0, 400) : '';
+    const linesText = (Array.isArray(body.topLines) ? body.topLines : [])
       .slice(0, 3)
       .map(
         (l, idx) =>
-          `Line ${idx + 1}: ${l.pvSan.slice(0, 6).join(' ')} (eval: ${
+          `Candidate ${idx + 1}: ${(l.pvSan || []).slice(0, 6).join(' ')} (eval: ${
             l.mateIn !== null ? `M${l.mateIn}` : `${((l.scoreCp ?? 0) / 100).toFixed(2)}`
           })`
       )
       .join('\n');
-    const motifsText = (body.tacticalMotifs || [])
-      .map((m) => `${m.type}: ${m.description}`)
+    const motifsText = (Array.isArray(body.tacticalMotifs) ? body.tacticalMotifs : [])
+      .slice(0, 6)
+      .map((m) => `${String(m.type).slice(0, 40)}: ${String(m.description).slice(0, 160)}`)
       .join('; ');
+    const oppThreatText = Array.isArray(body.opponentReplyLine) && body.opponentReplyLine.length > 0
+      ? body.opponentReplyLine.slice(0, 5).join(' ')
+      : 'None specified';
+    const recurringText = Array.isArray(body.recurringMistakes) && body.recurringMistakes.length > 0
+      ? body.recurringMistakes.slice(0, 4).map((s) => String(s).slice(0, 80)).join(', ')
+      : 'None tracked yet';
+    const wdlText = body.wdlBefore
+      ? `Before WDL: ${(body.wdlBefore[0] / 10).toFixed(1)}%W / ${(body.wdlBefore[1] / 10).toFixed(1)}%D / ${(body.wdlBefore[2] / 10).toFixed(1)}%L`
+      : 'WDL unavailable';
 
     const systemInstruction = `You are a Grandmaster Chess Coach inside Checkmate AI.
-Your job is to explain Stockfish engine findings in clear human language tailored to a ${level} player.
+Your job is to explain Stockfish 19 findings in clear human language tailored to a ${level} player.
 STRICT RULES:
-1. NEVER invent or hallucinate chess evaluations, classifications, or illegal moves. Treat Stockfish's evaluation and lines as absolute truth.
-2. Only reference moves that appear in the Stockfish lines, the played move, or the legal moves list for the position.
-3. For beginner: avoid deep jargon, explain core principles (king safety, piece development, hanging pieces, center control).
-4. For intermediate: explain tactical motifs, tempo, pawn structure, and candidate move comparisons.
-5. For advanced: discuss concrete calculation nuances, prophylaxis, imbalances, and endgame/positional plans.
-6. Keep responses concise, practical, and directly grounded in the provided position.`;
+1. NEVER invent or hallucinate chess evaluations, classifications, or illegal moves. Treat Stockfish's evaluation, WDL, and lines as absolute truth.
+2. Every move and variation you cite MUST be strictly legal from the supplied FEN and grounded in the Stockfish lines or legal move list.
+3. For beginner: explain core principles clearly without jargon (king safety, hanging pieces, development, center control).
+4. For intermediate: explain tactical motifs, opponent threats, candidate move comparisons, and middlegame/endgame plans.
+5. For advanced: discuss concrete calculation variations, prophylaxis, positional imbalances, and endgame technique.`;
 
     const userPrompt = `Position FEN (before move): ${body.fen}
-Game Phase: ${body.phase || 'middlegame'}
-Opening: ${body.openingName || 'Unknown'}
-Material Balance (White - Black pawns): ${body.materialDiff ?? 0}
-Played Move: ${body.playedSan || 'N/A'} (Classification: ${body.classification || 'Unknown'})
-Stockfish Best Move: ${body.bestMoveSan || 'N/A'}
-Evaluation Before (mover perspective): ${((body.cpBefore ?? 0) / 100).toFixed(2)} pawns
-Evaluation After (mover perspective): ${((body.cpAfter ?? 0) / 100).toFixed(2)} pawns
-Centipawn Loss: ${body.cpLoss ?? 0}
+Game Phase: ${String(body.phase || 'middlegame').slice(0, 30)}
+Opening: ${String(body.openingName || 'Unknown').slice(0, 80)}
+Material Balance (White - Black pawns): ${Number(body.materialDiff ?? 0)}
+Played Move: ${String(body.playedSan || 'N/A').slice(0, 16)} (Classification: ${String(body.classification || 'Unknown').slice(0, 20)})
+Stockfish Best Move: ${String(body.bestMoveSan || 'N/A').slice(0, 16)}
+Evaluation Before (mover perspective): ${((Number(body.cpBefore) || 0) / 100).toFixed(2)} pawns (${wdlText})
+Evaluation After (mover perspective): ${((Number(body.cpAfter) || 0) / 100).toFixed(2)} pawns
+Centipawn Loss: ${Number(body.cpLoss) || 0}
+Opponent Top Reply After Move: ${oppThreatText}
 Detected Tactical Motifs: ${motifsText || 'None flagged'}
-Stockfish Principal Variations:
+Player's Recurring Weaknesses: ${recurringText}
+Stockfish Multi-PV Candidates:
 ${linesText || 'No PV lines provided'}
-Sample Legal Moves in FEN: ${legalMovesList}
-${body.question ? `\nPlayer's Specific Question: "${body.question}"` : '\nProvide a clear coaching explanation for this move.'}`;
+Legal Moves in FEN: ${legalMovesList}
+${safeQuestion ? `\nPlayer's Specific Question: "${safeQuestion}"` : '\nProvide a thorough coaching explanation covering threats, positional plan, and candidate moves.'}`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: userPrompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              headline: {
-                type: Type.STRING,
-                description: 'Short 5-10 word coaching headline summarizing the move.',
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: userPrompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                headline: { type: Type.STRING },
+                explanation: { type: Type.STRING },
+                tacticalIdea: { type: Type.STRING },
+                opponentThreats: {
+                  type: Type.STRING,
+                  description: '1-2 sentences explaining the opponent threat or refutation grounded in Stockfish reply lines.',
+                },
+                positionalPlan: {
+                  type: Type.STRING,
+                  description: '1-2 sentences outlining the strategic plan for this phase.',
+                },
+                candidateComparisons: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      moveSan: { type: Type.STRING },
+                      evalLabel: { type: Type.STRING },
+                      summary: { type: Type.STRING },
+                    },
+                    required: ['moveSan', 'evalLabel', 'summary'],
+                  },
+                },
+                variations: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      label: { type: Type.STRING },
+                      movesSan: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                    },
+                    required: ['label', 'movesSan'],
+                  },
+                },
+                suggestedFocus: { type: Type.STRING },
+                recommendedMovesSan: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
               },
-              explanation: {
-                type: Type.STRING,
-                description: '2-4 sentences explaining WHY the move worked or failed based on Stockfish.',
-              },
-              tacticalIdea: {
-                type: Type.STRING,
-                description: '1-2 sentences describing the concrete tactical or positional idea.',
-              },
-              suggestedFocus: {
-                type: Type.STRING,
-                description: '1 actionable habit or checklist item the player can apply in future games.',
-              },
-              recommendedMovesSan: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Up to 3 legal SAN moves from the FEN position referenced in your advice.',
-              },
+              required: [
+                'headline',
+                'explanation',
+                'tacticalIdea',
+                'opponentThreats',
+                'positionalPlan',
+                'suggestedFocus',
+                'recommendedMovesSan',
+              ],
             },
-            required: ['headline', 'explanation', 'tacticalIdea', 'suggestedFocus', 'recommendedMovesSan'],
           },
-        },
-      });
+        }),
+        GEMINI_TIMEOUT_MS
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         headline?: string;
         explanation?: string;
         tacticalIdea?: string;
+        opponentThreats?: string;
+        positionalPlan?: string;
+        candidateComparisons?: Array<{ moveSan: string; evalLabel: string; summary: string }>;
+        variations?: Array<{ label: string; movesSan: string[] }>;
         suggestedFocus?: string;
         recommendedMovesSan?: string[];
       };
 
       const validatedMoves = validateMentionedMoves(body.fen, parsed.recommendedMovesSan || []);
+      const legalSet = new Set(chess.moves());
+
+      const validatedCandidates = (parsed.candidateComparisons || [])
+        .filter((c) => c && typeof c.moveSan === 'string' && legalSet.has(c.moveSan.trim()))
+        .slice(0, 3)
+        .map((c) => ({
+          moveSan: c.moveSan.trim(),
+          evalLabel: String(c.evalLabel || '').slice(0, 20),
+          summary: String(c.summary || '').slice(0, 200),
+        }));
+
+      const validatedVariations = (parsed.variations || [])
+        .slice(0, 3)
+        .map((v) => {
+          const check = validateVariationLine(body.fen!, v.movesSan || []);
+          return {
+            label: String(v.label || 'Engine Line').slice(0, 60),
+            movesSan: check.movesSan,
+            movesUci: check.movesUci,
+          };
+        })
+        .filter((v) => v.movesUci.length > 0);
 
       res.json({
         headline: parsed.headline || `${body.playedSan} (${body.classification})`,
         explanation: parsed.explanation || 'Analysis complete.',
         tacticalIdea: parsed.tacticalIdea || '',
+        opponentThreats: parsed.opponentThreats || '',
+        positionalPlan: parsed.positionalPlan || '',
+        candidateComparisons: validatedCandidates,
+        validatedVariations,
         suggestedFocus: parsed.suggestedFocus || '',
         validatedMoves,
         source: 'gemini',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini API request failed.';
-      const status = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') ? 429 : 502;
-      res.status(status).json({
-        error: msg,
-        code: status === 429 ? 'QUOTA_EXCEEDED' : 'GEMINI_ERROR',
-      });
+      const safe = sanitizeGeminiError(err, 'AI Coach explanation request failed.');
+      res.status(safe.status).json({ error: safe.error, code: safe.code });
     }
   });
 
-  app.post('/api/coach/training-plan', async (req: Request, res: Response) => {
+  app.post('/api/coach/training-plan', coachLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
@@ -355,7 +547,7 @@ ${body.question ? `\nPlayer's Specific Question: "${body.question}"` : '\nProvid
       };
     };
 
-    if (!stats || typeof stats.analyzedGames !== 'number') {
+    if (!stats || typeof stats.analyzedGames !== 'number' || !Number.isFinite(stats.analyzedGames)) {
       res.status(400).json({ error: 'Valid player statistics are required.' });
       return;
     }
@@ -365,44 +557,47 @@ Analyzed Games: ${stats.analyzedGames}
 Average Accuracy: ${stats.avgAccuracy ?? 0}%
 Average Centipawn Loss: ${stats.avgAcpl ?? 0}
 Blunders/Game: ${stats.blundersPerGame ?? 0}, Mistakes/Game: ${stats.mistakesPerGame ?? 0}
-Top Tactical Weaknesses: ${(stats.weaknesses?.tacticalWeaknesses || []).map((w) => `${w.name} (${w.count})`).join(', ') || 'None recorded yet'}
+Top Tactical Weaknesses: ${(stats.weaknesses?.tacticalWeaknesses || []).slice(0, 6).map((w) => `${w.name} (${w.count})`).join(', ') || 'None recorded yet'}
 Errors by Phase: Opening=${stats.weaknesses?.openingIssues ?? 0}, Middlegame=${stats.weaknesses?.middlegameIssues ?? 0}, Endgame=${stats.weaknesses?.endgameIssues ?? 0}
 Best Opening: ${stats.bestOpening ? `${stats.bestOpening.eco} ${stats.bestOpening.name} (${stats.bestOpening.winRate}%)` : 'N/A'}
 Worst Opening: ${stats.worstOpening ? `${stats.worstOpening.eco} ${stats.worstOpening.name} (${stats.worstOpening.winRate}%)` : 'N/A'}`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'You are a Grandmaster Chess Coach. Create a concrete, encouraging, data-grounded daily training plan strictly based on the player stats provided.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              primaryWeakness: { type: Type.STRING },
-              openingRecommendation: { type: Type.STRING },
-              tasks: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    targetCount: { type: Type.INTEGER },
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction:
+              'You are a Grandmaster Chess Coach. Create a concrete, encouraging, data-grounded daily training plan strictly based on the player stats provided.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING },
+                primaryWeakness: { type: Type.STRING },
+                openingRecommendation: { type: Type.STRING },
+                tasks: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      category: { type: Type.STRING },
+                      description: { type: Type.STRING },
+                      targetCount: { type: Type.INTEGER },
+                    },
+                    required: ['title', 'category', 'description', 'targetCount'],
                   },
-                  required: ['title', 'category', 'description', 'targetCount'],
                 },
               },
+              required: ['summary', 'primaryWeakness', 'openingRecommendation', 'tasks'],
             },
-            required: ['summary', 'primaryWeakness', 'openingRecommendation', 'tasks'],
           },
-        },
-      });
+        }),
+        GEMINI_TIMEOUT_MS
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         summary?: string;
@@ -434,12 +629,12 @@ Worst Opening: ${stats.worstOpening ? `${stats.worstOpening.eco} ${stats.worstOp
         })),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini API request failed.';
-      res.status(502).json({ error: msg, code: 'GEMINI_ERROR' });
+      const safe = sanitizeGeminiError(err, 'AI training plan generation failed.');
+      res.status(safe.status).json({ error: safe.error, code: safe.code });
     }
   });
 
-  app.post('/api/coach/game-lesson', async (req: Request, res: Response) => {
+  app.post('/api/coach/game-lesson', coachLimiter, async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
@@ -488,7 +683,7 @@ Worst Opening: ${stats.worstOpening ? `${stats.worstOpening.eco} ${stats.worstOp
       }
     });
 
-    const coachName = (body.coachName || 'Checkmate AI Coach').slice(0, 60);
+    const coachName = String(body.coachName || 'Checkmate AI Coach').slice(0, 60);
     const level =
       body.coachLevel === 'beginner' || body.coachLevel === 'advanced'
         ? body.coachLevel
@@ -499,70 +694,55 @@ Worst Opening: ${stats.worstOpening ? `${stats.worstOpening.eco} ${stats.worstOp
         ? validMistakes
             .map(
               (m) =>
-                `- Ply ${m.ply} (Move ${m.moveNumber}${m.color === 'w' ? '.' : '...'}): Played ${m.playedSan} [${m.classification}, -${(m.cpLoss / 100).toFixed(2)} pawns]. Stockfish Best: ${m.bestMoveSan} (${m.pvLine || m.bestMoveSan}). Phase: ${m.phase || 'middlegame'}. Motifs: ${(m.motifs || []).join('; ') || 'None'}. FEN: ${m.fenBefore}`
+                `- Ply ${m.ply} (Move ${m.moveNumber}${m.color === 'w' ? '.' : '...'}): Played ${String(m.playedSan).slice(0, 16)} [${String(m.classification).slice(0, 20)}, -${(Number(m.cpLoss) / 100).toFixed(2)} pawns]. Stockfish Best: ${String(m.bestMoveSan).slice(0, 16)} (${String(m.pvLine || m.bestMoveSan).slice(0, 80)}). Phase: ${String(m.phase || 'middlegame').slice(0, 20)}. Motifs: ${(m.motifs || []).slice(0, 3).join('; ') || 'None'}. FEN: ${m.fenBefore}`
             )
             .join('\n')
         : 'Zero inaccuracies, mistakes, or blunders were played!';
 
-    const prompt = `You are ${coachName} (teaching specialty: ${body.coachSpecialty || 'complete chess improvement'}, level: ${level}).
-You just finished reviewing a game where the student played ${body.playerColor === 'b' ? 'Black' : 'White'} (Result: ${body.result || '*'}, Opening: ${body.openingName || 'Unknown'}, Accuracy: ${body.accuracy ?? 0}%, ACPL: ${body.acpl ?? 0}).
+    const prompt = `You are ${coachName} (teaching specialty: ${String(body.coachSpecialty || 'complete chess improvement').slice(0, 80)}, level: ${level}).
+You just finished reviewing a game where the student played ${body.playerColor === 'b' ? 'Black' : 'White'} (Result: ${String(body.result || '*').slice(0, 10)}, Opening: ${String(body.openingName || 'Unknown').slice(0, 80)}, Accuracy: ${Number(body.accuracy ?? 0)}%, ACPL: ${Number(body.acpl ?? 0)}).
 
 Stockfish-verified mistakes to teach the student from:
 ${mistakesPrompt}
 
-Write a warm, clear, Chess.com-coach-style post-game lesson explaining what went wrong on each flagged move and how to improve. Never invent moves outside Stockfish's best moves or the played moves.`;
+Write a warm, clear post-game lesson explaining what went wrong on each flagged move and how to improve. Never invent moves outside Stockfish's best moves or the played moves.`;
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'You are an encouraging chess coach reviewing a student game strictly grounded in Stockfish facts. Be concrete, clear, and concise.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: {
-                type: Type.STRING,
-                description: '2-3 sentence overall review of how the student played this game.',
-              },
-              turningPoint: {
-                type: Type.STRING,
-                description: '1-2 sentences identifying the single biggest turning point of the game.',
-              },
-              keyTakeaway: {
-                type: Type.STRING,
-                description: '1 concrete habit for the student to practice next game.',
-              },
-              mistakeLessons: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    ply: { type: Type.INTEGER },
-                    whatWentWrong: {
-                      type: Type.STRING,
-                      description: '1-2 plain-language sentences explaining why the played move hurt the position.',
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction:
+              'You are an encouraging chess coach reviewing a student game strictly grounded in Stockfish facts. Be concrete, clear, and concise.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING },
+                turningPoint: { type: Type.STRING },
+                keyTakeaway: { type: Type.STRING },
+                mistakeLessons: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      ply: { type: Type.INTEGER },
+                      whatWentWrong: { type: Type.STRING },
+                      betterPlan: { type: Type.STRING },
+                      habitTip: { type: Type.STRING },
                     },
-                    betterPlan: {
-                      type: Type.STRING,
-                      description: '1-2 sentences explaining why Stockfish best move works.',
-                    },
-                    habitTip: {
-                      type: Type.STRING,
-                      description: '1 short actionable rule of thumb.',
-                    },
+                    required: ['ply', 'whatWentWrong', 'betterPlan', 'habitTip'],
                   },
-                  required: ['ply', 'whatWentWrong', 'betterPlan', 'habitTip'],
                 },
               },
+              required: ['summary', 'turningPoint', 'keyTakeaway', 'mistakeLessons'],
             },
-            required: ['summary', 'turningPoint', 'keyTakeaway', 'mistakeLessons'],
           },
-        },
-      });
+        }),
+        GEMINI_TIMEOUT_MS
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         summary?: string;
@@ -605,12 +785,8 @@ Write a warm, clear, Chess.com-coach-style post-game lesson explaining what went
         source: 'gemini',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini API request failed.';
-      const status = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') ? 429 : 502;
-      res.status(status).json({
-        error: msg,
-        code: status === 429 ? 'QUOTA_EXCEEDED' : 'GEMINI_ERROR',
-      });
+      const safe = sanitizeGeminiError(err, 'AI lesson generation failed.');
+      res.status(safe.status).json({ error: safe.error, code: safe.code });
     }
   });
 

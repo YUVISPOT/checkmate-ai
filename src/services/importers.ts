@@ -17,19 +17,75 @@ export interface ImportedGamePreview {
   blackElo?: number;
   result: string;
   date: string;
+  timestampMs?: number;
   timeControl: string;
+  timeClass?: string;
   rated?: boolean;
   pgn: string;
   url?: string;
 }
 
-export async function fetchChessComArchives(username: string): Promise<ChessComArchiveEntry[]> {
+export interface ImportProgressUpdate {
+  fetchedCount: number;
+  pagesCompleted: number;
+  totalPages?: number;
+  currentLabel: string;
+  nextCursor: string | number | null;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Import cancelled', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Import cancelled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchWithRateLimitRetry(
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+  maxRetries = 3
+): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    if (signal?.aborted) {
+      throw new DOMException('Import cancelled', 'AbortError');
+    }
+    const res = await fetch(url, { ...init, signal });
+    if (res.status === 429 && attempt < maxRetries) {
+      const retryHeader = Number(res.headers.get('Retry-After') || '0');
+      const delayMs = retryHeader > 0 ? Math.min(15000, retryHeader * 1000) : 1500 * Math.pow(2, attempt);
+      attempt++;
+      await sleepWithAbort(delayMs, signal);
+      continue;
+    }
+    return res;
+  }
+}
+
+export async function fetchChessComArchives(
+  username: string,
+  signal?: AbortSignal
+): Promise<ChessComArchiveEntry[]> {
   const clean = username.trim().toLowerCase();
   if (!clean) throw new Error('Enter a Chess.com username.');
 
-  const res = await fetch(`https://api.chess.com/pub/player/${encodeURIComponent(clean)}/games/archives`, {
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithRateLimitRetry(
+    `https://api.chess.com/pub/player/${encodeURIComponent(clean)}/games/archives`,
+    { headers: { Accept: 'application/json' } },
+    signal
+  );
 
   if (res.status === 404) {
     throw new Error(`Chess.com player "${username}" was not found.`);
@@ -60,14 +116,43 @@ export async function fetchChessComArchives(username: string): Promise<ChessComA
     });
 }
 
-export async function fetchChessComMonthGames(archiveUrl: string): Promise<ImportedGamePreview[]> {
+export interface ChessComGameFilter {
+  perfType?: string; // all | bullet | blitz | rapid | classical | daily
+  rated?: 'all' | 'rated' | 'casual';
+  sinceDate?: string; // YYYY-MM-DD
+  untilDate?: string; // YYYY-MM-DD
+}
+
+export function filterImportedPreview(
+  preview: ImportedGamePreview,
+  filter?: ChessComGameFilter
+): boolean {
+  if (!filter) return true;
+  if (filter.perfType && filter.perfType !== 'all') {
+    const tc = (preview.timeClass || preview.timeControl || '').toLowerCase();
+    if (!tc.includes(filter.perfType.toLowerCase())) return false;
+  }
+  if (filter.rated === 'rated' && preview.rated !== true) return false;
+  if (filter.rated === 'casual' && preview.rated !== false) return false;
+  if (filter.sinceDate && preview.date !== 'Unknown' && preview.date < filter.sinceDate) return false;
+  if (filter.untilDate && preview.date !== 'Unknown' && preview.date > filter.untilDate) return false;
+  return true;
+}
+
+export async function fetchChessComMonthGames(
+  archiveUrl: string,
+  filter?: ChessComGameFilter,
+  signal?: AbortSignal
+): Promise<ImportedGamePreview[]> {
   if (!archiveUrl.startsWith('https://api.chess.com/pub/player/')) {
     throw new Error('Invalid Chess.com archive URL.');
   }
 
-  const res = await fetch(archiveUrl, {
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithRateLimitRetry(
+    archiveUrl,
+    { headers: { Accept: 'application/json' } },
+    signal
+  );
   if (res.status === 404) {
     throw new Error('Selected monthly archive is unavailable.');
   }
@@ -98,20 +183,24 @@ export async function fetchChessComMonthGames(archiveUrl: string): Promise<Impor
   for (let i = games.length - 1; i >= 0; i--) {
     const g = games[i];
     if (!g.pgn) continue;
-    if (g.rules && g.rules !== 'chess') continue; // Skip Chess960/variants cleanly or let parser flag if imported directly
+    if (g.rules && g.rules !== 'chess') continue;
 
     let result = '*';
     if (g.white?.result === 'win') result = '1-0';
     else if (g.black?.result === 'win') result = '0-1';
-    else if (g.white?.result && ['agreed', 'repetition', 'stalemate', 'insufficient', '50move', 'timevsinsufficient'].includes(g.white.result)) {
+    else if (
+      g.white?.result &&
+      ['agreed', 'repetition', 'stalemate', 'insufficient', '50move', 'timevsinsufficient'].includes(
+        g.white.result
+      )
+    ) {
       result = '1/2-1/2';
     }
 
-    const date = g.end_time
-      ? new Date(g.end_time * 1000).toISOString().slice(0, 10)
-      : 'Unknown';
+    const timestampMs = g.end_time ? g.end_time * 1000 : undefined;
+    const date = timestampMs ? new Date(timestampMs).toISOString().slice(0, 10) : 'Unknown';
 
-    previews.push({
+    const preview: ImportedGamePreview = {
       id: g.url || `chesscom_${i}_${date}`,
       source: 'chesscom',
       white: g.white?.username || 'White',
@@ -120,14 +209,91 @@ export async function fetchChessComMonthGames(archiveUrl: string): Promise<Impor
       blackElo: g.black?.rating,
       result,
       date,
+      timestampMs,
       timeControl: `${g.time_class || ''} (${g.time_control || '?'})`.trim(),
+      timeClass: g.time_class,
       rated: g.rated,
       pgn: g.pgn,
       url: g.url,
-    });
+    };
+
+    if (filterImportedPreview(preview, filter)) {
+      previews.push(preview);
+    }
   }
 
   return previews;
+}
+
+/**
+ * Paginated multi-archive Chess.com importer with date filtering, rate-limit backoff,
+ * cancellation, and resume checkpoint index support.
+ */
+export async function fetchChessComPaginatedHistory(params: {
+  username: string;
+  archives?: ChessComArchiveEntry[];
+  filter?: ChessComGameFilter;
+  maxGames?: number; // undefined = unlimited within filtered archives
+  startArchiveIndex?: number;
+  signal?: AbortSignal;
+  onProgress?: (update: ImportProgressUpdate) => void;
+  onBatch?: (batch: ImportedGamePreview[]) => Promise<void> | void;
+}): Promise<{
+  games: ImportedGamePreview[];
+  nextArchiveIndex: number | null;
+  exhausted: boolean;
+}> {
+  const archives = params.archives || (await fetchChessComArchives(params.username, params.signal));
+  const startMonth = params.filter?.sinceDate?.slice(0, 7); // YYYY-MM
+  const endMonth = params.filter?.untilDate?.slice(0, 7);
+
+  const matchingArchives = archives.filter((a) => {
+    const ym = `${a.year}-${a.month.padStart(2, '0')}`;
+    if (startMonth && ym < startMonth) return false;
+    if (endMonth && ym > endMonth) return false;
+    return true;
+  });
+
+  const allGames: ImportedGamePreview[] = [];
+  const startIdx = Math.max(0, params.startArchiveIndex ?? 0);
+
+  for (let idx = startIdx; idx < matchingArchives.length; idx++) {
+    if (params.signal?.aborted) {
+      return { games: allGames, nextArchiveIndex: idx, exhausted: false };
+    }
+
+    const archive = matchingArchives[idx];
+    const batch = await fetchChessComMonthGames(archive.url, params.filter, params.signal);
+
+    let accepted = batch;
+    if (params.maxGames && allGames.length + batch.length > params.maxGames) {
+      accepted = batch.slice(0, params.maxGames - allGames.length);
+    }
+
+    allGames.push(...accepted);
+    if (params.onBatch && accepted.length > 0) {
+      await params.onBatch(accepted);
+    }
+
+    const nextIdx = idx + 1 < matchingArchives.length ? idx + 1 : null;
+    params.onProgress?.({
+      fetchedCount: allGames.length,
+      pagesCompleted: idx + 1,
+      totalPages: matchingArchives.length,
+      currentLabel: archive.label,
+      nextCursor: nextIdx,
+    });
+
+    if (params.maxGames && allGames.length >= params.maxGames) {
+      return { games: allGames, nextArchiveIndex: nextIdx, exhausted: nextIdx === null };
+    }
+
+    if (nextIdx !== null) {
+      await sleepWithAbort(120, params.signal);
+    }
+  }
+
+  return { games: allGames, nextArchiveIndex: null, exhausted: true };
 }
 
 export interface LichessFilterOptions {
@@ -137,49 +303,10 @@ export interface LichessFilterOptions {
   rated?: 'all' | 'rated' | 'casual';
   sinceDate?: string; // YYYY-MM-DD
   untilDate?: string; // YYYY-MM-DD
+  untilMs?: number;
 }
 
-export async function fetchLichessGames(opts: LichessFilterOptions): Promise<ImportedGamePreview[]> {
-  const clean = opts.username.trim();
-  if (!clean) throw new Error('Enter a Lichess username.');
-
-  const params = new URLSearchParams();
-  params.set('max', String(Math.min(50, Math.max(1, opts.max ?? 20))));
-  params.set('pgnInJson', 'true');
-  params.set('opening', 'true');
-
-  if (opts.perfType && opts.perfType !== 'all') {
-    params.set('perfType', opts.perfType);
-  }
-  if (opts.rated === 'rated') params.set('rated', 'true');
-  if (opts.rated === 'casual') params.set('rated', 'false');
-  if (opts.sinceDate) {
-    const ms = Date.parse(opts.sinceDate);
-    if (!Number.isNaN(ms)) params.set('since', String(ms));
-  }
-  if (opts.untilDate) {
-    const ms = Date.parse(opts.untilDate);
-    if (!Number.isNaN(ms)) params.set('until', String(ms + 86399999));
-  }
-
-  const res = await fetch(
-    `https://lichess.org/api/games/user/${encodeURIComponent(clean)}?${params.toString()}`,
-    {
-      headers: { Accept: 'application/x-ndjson' },
-    }
-  );
-
-  if (res.status === 404) {
-    throw new Error(`Lichess user "${clean}" was not found.`);
-  }
-  if (res.status === 429) {
-    throw new Error('Lichess API rate limit reached. Wait 1 minute before requesting more games.');
-  }
-  if (!res.ok) {
-    throw new Error(`Lichess API error (${res.status}). Unable to export games.`);
-  }
-
-  const text = await res.text();
+function parseLichessNdjson(text: string): ImportedGamePreview[] {
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
   const previews: ImportedGamePreview[] = [];
 
@@ -226,7 +353,9 @@ export async function fetchLichessGames(opts: LichessFilterOptions): Promise<Imp
         blackElo: obj.players?.black?.rating,
         result,
         date: obj.createdAt ? new Date(obj.createdAt).toISOString().slice(0, 10) : 'Unknown',
+        timestampMs: obj.createdAt,
         timeControl: tc,
+        timeClass: obj.speed,
         rated: obj.rated,
         pgn: obj.pgn,
         url: `https://lichess.org/${obj.id}`,
@@ -237,6 +366,131 @@ export async function fetchLichessGames(opts: LichessFilterOptions): Promise<Imp
   }
 
   return previews;
+}
+
+export async function fetchLichessGames(
+  opts: LichessFilterOptions,
+  signal?: AbortSignal
+): Promise<ImportedGamePreview[]> {
+  const clean = (opts.username || '').trim();
+  if (!clean) throw new Error('Enter a Lichess username.');
+
+  const params = new URLSearchParams();
+  params.set('max', String(Math.max(1, Math.min(300, opts.max ?? 100))));
+  params.set('pgnInJson', 'true');
+  params.set('opening', 'true');
+
+  if (opts.perfType && opts.perfType !== 'all') {
+    params.set('perfType', opts.perfType);
+  }
+  if (opts.rated === 'rated') params.set('rated', 'true');
+  if (opts.rated === 'casual') params.set('rated', 'false');
+  if (opts.sinceDate) {
+    const ms = Date.parse(opts.sinceDate);
+    if (!Number.isNaN(ms)) params.set('since', String(ms));
+  }
+  if (typeof opts.untilMs === 'number' && Number.isFinite(opts.untilMs)) {
+    params.set('until', String(opts.untilMs));
+  } else if (opts.untilDate) {
+    const ms = Date.parse(opts.untilDate);
+    if (!Number.isNaN(ms)) params.set('until', String(ms + 86399999));
+  }
+
+  const res = await fetchWithRateLimitRetry(
+    `https://lichess.org/api/games/user/${encodeURIComponent(clean)}?${params.toString()}`,
+    { headers: { Accept: 'application/x-ndjson' } },
+    signal
+  );
+
+  if (res.status === 404) {
+    throw new Error(`Lichess user "${clean}" was not found.`);
+  }
+  if (res.status === 429) {
+    throw new Error('Lichess API rate limit reached. Wait 1 minute before requesting more games.');
+  }
+  if (!res.ok) {
+    throw new Error(`Lichess API error (${res.status}). Unable to export games.`);
+  }
+
+  const text = await res.text();
+  return parseLichessNdjson(text);
+}
+
+/**
+ * Paginated Lichess history exporter iterating backwards with `until` timestamp cursor
+ * so large histories can be imported safely without hitting artificial 25-game caps.
+ */
+export async function fetchLichessPaginatedHistory(params: {
+  filter: LichessFilterOptions;
+  pageSize?: number;
+  maxGames?: number; // undefined = fetch full matching history
+  resumeUntilMs?: number | null;
+  signal?: AbortSignal;
+  onProgress?: (update: ImportProgressUpdate) => void;
+  onBatch?: (batch: ImportedGamePreview[]) => Promise<void> | void;
+}): Promise<{
+  games: ImportedGamePreview[];
+  nextUntilMs: number | null;
+  exhausted: boolean;
+}> {
+  const pageSize = Math.max(1, Math.min(200, params.pageSize ?? 100));
+  const allGames: ImportedGamePreview[] = [];
+  const seenIds = new Set<string>();
+  let cursorUntil: number | undefined = params.resumeUntilMs ?? undefined;
+  let page = 0;
+
+  while (true) {
+    if (params.signal?.aborted) {
+      return { games: allGames, nextUntilMs: cursorUntil ?? null, exhausted: false };
+    }
+
+    const remaining = params.maxGames ? params.maxGames - allGames.length : pageSize;
+    const batchMax = Math.min(pageSize, Math.max(1, remaining));
+
+    const batch = await fetchLichessGames(
+      {
+        ...params.filter,
+        max: batchMax,
+        untilMs: cursorUntil,
+      },
+      params.signal
+    );
+
+    page++;
+    const fresh = batch.filter((g) => !seenIds.has(g.id));
+    for (const g of fresh) seenIds.add(g.id);
+
+    allGames.push(...fresh);
+    if (params.onBatch && fresh.length > 0) {
+      await params.onBatch(fresh);
+    }
+
+    const oldestTs = batch.reduce<number | null>(
+      (min, g) => (g.timestampMs && (min === null || g.timestampMs < min) ? g.timestampMs : min),
+      null
+    );
+    const nextCursor = oldestTs !== null ? oldestTs - 1 : null;
+    const hitEnd = batch.length < batchMax || fresh.length === 0 || nextCursor === null;
+    const hitCap = Boolean(params.maxGames && allGames.length >= params.maxGames);
+
+    params.onProgress?.({
+      fetchedCount: allGames.length,
+      pagesCompleted: page,
+      currentLabel: `Page ${page} (${allGames[allGames.length - 1]?.date || 'latest'})`,
+      nextCursor: hitEnd ? null : nextCursor,
+    });
+
+    if (hitEnd || hitCap) {
+      return {
+        games: allGames,
+        nextUntilMs: hitEnd ? null : nextCursor,
+        exhausted: hitEnd,
+      };
+    }
+
+    cursorUntil = nextCursor ?? undefined;
+    await sleepWithAbort(350, params.signal);
+  }
 }
 
 export function previewToGameRecord(preview: ImportedGamePreview, playerUsername?: string): GameRecord {

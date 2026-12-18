@@ -14,6 +14,7 @@ import {
 import {
   buildCoachHeadline,
   CLASSIFICATION_DISPLAY_ORDER,
+  computeGameReviewReport,
   computePhaseInsights,
   estimateGameRating,
   type PhaseRatingTier,
@@ -126,6 +127,11 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
   const turningPoints = useMemo(
     () => extractKeyTurningPoints(analysis.moves, 4),
     [analysis.moves]
+  );
+
+  const reviewReport = useMemo(
+    () => computeGameReviewReport(analysis),
+    [analysis]
   );
 
   const whiteRating = useMemo(
@@ -424,6 +430,78 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
             </div>
           ))}
         </div>
+      </div>
+
+      {/* Detailed Game Review Report */}
+      <div className="space-y-2 border-t border-[#272f36] pt-3" data-testid="full-game-review-report">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-bold tracking-wide text-white">Game Review Breakdown</span>
+          <span className="text-[11px] text-slate-400">
+            {analysis.engineConfig?.wdlEnabled ? 'WDL + CP' : 'Stockfish CP'} · d{analysis.depth}
+          </span>
+        </div>
+
+        <div className="space-y-1.5">
+          {[
+            { title: 'Turning Point', item: reviewReport.turningPoint },
+            { title: 'Biggest Blunder', item: reviewReport.biggestBlunder },
+            { title: 'Biggest Mistake', item: reviewReport.biggestMistake },
+            { title: 'Missed Win', item: reviewReport.missedWinningOpportunity },
+            { title: 'Best Move', item: reviewReport.bestMove },
+            { title: 'Best Tactic', item: reviewReport.bestTacticalOpportunity },
+          ]
+            .filter((entry) => entry.item !== null)
+            .map((entry) => {
+              const item = entry.item!;
+              return (
+                <button
+                  key={`${entry.title}-${item.ply}`}
+                  type="button"
+                  onClick={() => onSelectPly(item.ply)}
+                  className="flex w-full items-start justify-between gap-2 rounded-lg border border-[#272f36] bg-[#0e1113] px-2.5 py-2 text-left text-xs transition-colors hover:border-[#81b64c]/60 hover:bg-[#171e24]"
+                >
+                  <div className="flex min-w-0 items-start gap-2">
+                    <ClassificationCircleIcon classification={item.classification} size="sm" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                          {entry.title}
+                        </span>
+                        <span className="font-mono font-bold text-white">{item.label}</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-snug text-slate-400">{item.detail}</p>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 pt-1 text-center text-[11px]">
+          <div className="rounded-md border border-[#272f36] bg-[#0e1113] p-1.5">
+            <div className="text-[10px] text-slate-400">Opening Slips</div>
+            <div className="font-mono font-bold text-slate-200">
+              {reviewReport.openingMistakes.length}
+            </div>
+          </div>
+          <div className="rounded-md border border-[#272f36] bg-[#0e1113] p-1.5">
+            <div className="text-[10px] text-slate-400">Middlegame</div>
+            <div className="font-mono font-bold text-slate-200">
+              {reviewReport.middlegameWeaknesses.length}
+            </div>
+          </div>
+          <div className="rounded-md border border-[#272f36] bg-[#0e1113] p-1.5">
+            <div className="text-[10px] text-slate-400">Endgame</div>
+            <div className="font-mono font-bold text-slate-200">
+              {reviewReport.endgameMistakes.length}
+            </div>
+          </div>
+        </div>
+
+        <p className="rounded-md border border-[#272f36] bg-[#0e1113] px-2.5 py-1.5 text-[11px] text-slate-300">
+          {reviewReport.positionControl.summary} (W {reviewReport.positionControl.whiteWinningPlies} ·
+          Equal {reviewReport.positionControl.balancedPlies} · B {reviewReport.positionControl.blackWinningPlies})
+        </p>
       </div>
     </div>
   );
