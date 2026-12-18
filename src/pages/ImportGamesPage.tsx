@@ -101,31 +101,44 @@ export const ImportGamesPage: React.FC<ImportGamesPageProps> = ({
     };
   }, []);
 
-  const existingSummaryKeys = useMemo(
-    () =>
-      new Set(
-        existingGames.map(
-          (g) =>
-            `${g.headers.white.toLowerCase()}|${g.headers.black.toLowerCase()}|${g.headers.date}|${g.headers.result}`
-        )
-      ),
+  const existingFingerprints = useMemo(
+    () => new Set(existingGames.map((g) => computeGameFingerprint(g))),
     [existingGames]
   );
 
-  const existingUrls = useMemo(
-    () =>
-      new Set(
-        existingGames
-          .map((g) => g.headers.url?.trim().toLowerCase())
-          .filter((u): u is string => Boolean(u))
-      ),
-    [existingGames]
-  );
+  const previewFingerprintMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of [...ccGames, ...liGames]) {
+      if (p.url) {
+        map.set(
+          p.id,
+          computeGameFingerprint({
+            headers: {
+              event: '',
+              site: '',
+              date: p.date,
+              white: p.white,
+              black: p.black,
+              result: p.result as GameRecord['headers']['result'],
+              url: p.url,
+            },
+            moves: [],
+          })
+        );
+      } else {
+        try {
+          map.set(p.id, computeGameFingerprint(previewToGameRecord(p)));
+        } catch {
+          // Ignore malformed preview PGN
+        }
+      }
+    }
+    return map;
+  }, [ccGames, liGames]);
 
   const isPreviewDuplicate = (p: ImportedGamePreview) => {
-    if (p.url && existingUrls.has(p.url.trim().toLowerCase())) return true;
-    const summaryKey = `${p.white.toLowerCase()}|${p.black.toLowerCase()}|${p.date}|${p.result}`;
-    return existingSummaryKeys.has(summaryKey);
+    const fp = previewFingerprintMap.get(p.id);
+    return fp ? existingFingerprints.has(fp) : false;
   };
 
   const handleParseAndImportPgn = async () => {
@@ -375,7 +388,7 @@ export const ImportGamesPage: React.FC<ImportGamesPageProps> = ({
       } else {
         let totalAdded = resumeFromCheckpoint && liCheckpoint ? liCheckpoint.importedCount : 0;
         let totalSkipped = resumeFromCheckpoint && liCheckpoint ? liCheckpoint.skippedCount : 0;
-        const previews: ImportedGamePreview[] = [];
+        const collectedPreviews: ImportedGamePreview[] = [];
 
         const res = await fetchLichessPaginatedHistory({
           filter: filterOpts,
@@ -385,28 +398,30 @@ export const ImportGamesPage: React.FC<ImportGamesPageProps> = ({
           signal: controller.signal,
           onProgress: (p) => setLiProgress(p),
           onBatch: async (batch) => {
-            previews.push(...batch);
-            setLiGames((prev) => [...prev, ...batch].slice(0, 200));
+            collectedPreviews.push(...batch);
+            setLiGames(collectedPreviews.slice(0, 200));
+            const records: GameRecord[] = [];
+            for (const p of batch) {
+              try {
+                records.push(previewToGameRecord(p, liUsername));
+              } catch {
+                totalSkipped++;
+              }
+            }
+            if (records.length > 0) {
+              const batchRes = await onImportBatch(records, { stayOnPage: true });
+              if (batchRes) {
+                totalAdded += batchRes.added;
+                totalSkipped += batchRes.skipped;
+              } else {
+                totalAdded += records.length;
+              }
+            }
           },
         });
 
-        // Deduplicate & persist previewed games if requested directly, or save checkpoint if aborted mid-stream
+        setLiGames(collectedPreviews.slice(0, 200));
         if (controller.signal.aborted && res.nextUntilMs !== null) {
-          const records: GameRecord[] = [];
-          for (const p of previews) {
-            try {
-              records.push(previewToGameRecord(p, liUsername));
-            } catch {
-              totalSkipped++;
-            }
-          }
-          if (records.length > 0) {
-            const batchRes = await onImportBatch(records, { stayOnPage: true });
-            if (batchRes) {
-              totalAdded += batchRes.added;
-              totalSkipped += batchRes.skipped;
-            }
-          }
           const cp: ImportCheckpoint = {
             source: 'lichess',
             username: liUsername.trim(),
@@ -418,15 +433,33 @@ export const ImportGamesPage: React.FC<ImportGamesPageProps> = ({
           };
           await saveImportCheckpoint(cp);
           setLiCheckpoint(cp);
-          setLiStatus(`Paused with ${totalAdded} saved games. Click Resume to continue.`);
+          setLiStatus(
+            `Paused after importing ${totalAdded} games (${totalSkipped} skipped). Click Resume to continue.`
+          );
+        } else if (!res.exhausted && res.nextUntilMs !== null) {
+          const cp: ImportCheckpoint = {
+            source: 'lichess',
+            username: liUsername.trim(),
+            filtersKey,
+            nextCursor: res.nextUntilMs,
+            importedCount: totalAdded,
+            skippedCount: totalSkipped,
+            updatedAt: Date.now(),
+          };
+          await saveImportCheckpoint(cp);
+          setLiCheckpoint(cp);
+          setLiStatus(
+            `Imported ${totalAdded} Lichess games (${totalSkipped} duplicate/unsupported skipped). Click Resume to load older games.`
+          );
         } else {
           await clearImportCheckpoint('lichess');
           setLiCheckpoint(null);
-          if (res.games.length === 0) {
+          if (collectedPreviews.length === 0 && totalAdded === 0 && totalSkipped === 0) {
             setLiError('No standard chess games matched those filters.');
           } else {
-            setLiGames(res.games);
-            setLiStatus(`Fetched ${res.games.length} games across paginated Lichess history.`);
+            setLiStatus(
+              `Imported ${totalAdded} Lichess games (${totalSkipped} duplicate/unsupported skipped).`
+            );
           }
         }
       }

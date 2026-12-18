@@ -15,16 +15,28 @@ import {
   isPuzzleDue,
   recordPuzzleAttempt,
   validatePuzzleMove,
+  verifyAlternativePuzzleMove,
   verifyPuzzleWithStockfish,
 } from '../chess/puzzles';
+import type { PuzzleDrillSession } from '../chess/trainingSessions';
 import type { AnalysisSettings, ChessPuzzle } from '../chess/types';
 import { Chessboard, type BoardArrow } from '../components/Chessboard';
+import { PuzzleTrainerView, type TrainerMode } from '../components/PuzzleTrainerView';
 import { stockfishService } from '../engine/stockfishService';
 import { playChessSound } from '../utils/sound';
 
 interface PuzzlesPageProps {
   puzzles: ChessPuzzle[];
   settings: AnalysisSettings;
+  activeTab?: 'personal' | 'trainer';
+  trainerTheme?: string;
+  trainerMode?: TrainerMode;
+  drillSession?: PuzzleDrillSession | null;
+  onTabChange?: (tab: 'personal' | 'trainer') => void;
+  onTrainerRouteChange?: (state: { mode: TrainerMode; theme: string }) => void;
+  onDrillPuzzleSolved?: () => void;
+  onDismissDrill?: () => void;
+  onBackToCoach?: () => void;
   onUpdatePuzzle: (puzzle: ChessPuzzle) => Promise<void>;
   onAddStarterPuzzles: (puzzles: ChessPuzzle[]) => Promise<void>;
   onGoToAnalyze: () => void;
@@ -108,10 +120,35 @@ const STARTER_PRACTICE_PUZZLES: ChessPuzzle[] = [
 export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
   puzzles,
   settings,
+  activeTab: controlledTab,
+  trainerTheme = 'all',
+  trainerMode = 'rated',
+  drillSession = null,
+  onTabChange,
+  onTrainerRouteChange,
+  onDrillPuzzleSolved,
+  onDismissDrill,
+  onBackToCoach,
   onUpdatePuzzle,
   onAddStarterPuzzles,
   onGoToAnalyze,
 }) => {
+  const [internalTab, setInternalTab] = useState<'personal' | 'trainer'>(
+    drillSession ? 'trainer' : controlledTab ?? 'personal'
+  );
+  const activeTab = controlledTab ?? internalTab;
+
+  useEffect(() => {
+    if (controlledTab) {
+      setInternalTab(controlledTab);
+    }
+  }, [controlledTab]);
+
+  const handleSelectTab = (next: 'personal' | 'trainer') => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
+
   const [filter, setFilter] = useState<'due' | 'unsolved' | 'all' | 'solved'>('due');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [verifying, setVerifying] = useState(false);
@@ -137,38 +174,58 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
   }, [puzzles, filteredPuzzles, selectedId]);
 
   const [boardFen, setBoardFen] = useState<string>('');
+  const [activeLineUci, setActiveLineUci] = useState<string[]>([]);
   const [stepIndex, setStepIndex] = useState<number>(0);
   const [hintLevel, setHintLevel] = useState<number>(0);
   const [feedback, setFeedback] = useState<'idle' | 'correct-step' | 'solved' | 'wrong'>('idle');
   const [lastMoved, setLastMoved] = useState<{ from: string; to: string } | null>(null);
   const [lastSolveMs, setLastSolveMs] = useState<number | null>(null);
+  const [isCheckingMove, setIsCheckingMove] = useState(false);
+  const [isOpponentReplying, setIsOpponentReplying] = useState(false);
   const solveStartRef = useRef<number>(Date.now());
+  const oppReplyTimeoutRef = useRef<number | null>(null);
+  const moveAbortRef = useRef<AbortController | null>(null);
+  const moveSessionRef = useRef<number>(0);
 
-  useEffect(() => {
-    if (activePuzzle) {
-      setBoardFen(activePuzzle.fen);
-      setStepIndex(0);
-      setHintLevel(0);
-      setFeedback('idle');
-      setLastSolvedReset();
-      setLastMoved(activePuzzle.opponentLastMove || null);
-      solveStartRef.current = Date.now();
+  const resetPuzzleRunState = (puzzle: ChessPuzzle) => {
+    moveSessionRef.current += 1;
+    moveAbortRef.current?.abort();
+    moveAbortRef.current = null;
+    if (oppReplyTimeoutRef.current !== null) {
+      window.clearTimeout(oppReplyTimeoutRef.current);
+      oppReplyTimeoutRef.current = null;
     }
-  }, [activePuzzle?.id]);
-
-  function setLastSolvedReset() {
-    setLastSolveMs(null);
-  }
-
-  const handleRetry = () => {
-    if (!activePuzzle) return;
-    setBoardFen(activePuzzle.fen);
+    setIsCheckingMove(false);
+    setIsOpponentReplying(false);
+    setBoardFen(puzzle.fen);
+    setActiveLineUci(puzzle.solutionUci);
     setStepIndex(0);
     setHintLevel(0);
     setFeedback('idle');
     setLastSolveMs(null);
-    setLastMoved(activePuzzle.opponentLastMove || null);
+    setLastMoved(puzzle.opponentLastMove || null);
     solveStartRef.current = Date.now();
+  };
+
+  useEffect(() => {
+    if (activePuzzle) {
+      resetPuzzleRunState(activePuzzle);
+    }
+  }, [activePuzzle?.id]);
+
+  useEffect(() => {
+    return () => {
+      moveSessionRef.current += 1;
+      moveAbortRef.current?.abort();
+      if (oppReplyTimeoutRef.current !== null) {
+        window.clearTimeout(oppReplyTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  const handleRetry = () => {
+    if (!activePuzzle) return;
+    resetPuzzleRunState(activePuzzle);
   };
 
   const handleVerifyQueueWithStockfish = async () => {
@@ -209,56 +266,14 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
     }
   };
 
-  const handlePuzzleMove = ({
-    from,
-    to,
-    promotion,
-  }: {
-    from: string;
-    to: string;
-    promotion?: PieceSymbol;
-  }) => {
-    if (!activePuzzle || feedback === 'solved') return false;
-    const expectedUci = activePuzzle.solutionUci[stepIndex];
-    if (!expectedUci) return false;
-
-    const acceptedFirstMoves = stepIndex === 0 ? activePuzzle.acceptedMovesUci : undefined;
-    const result = validatePuzzleMove(
-      boardFen,
-      from,
-      to,
-      promotion || 'q',
-      expectedUci,
-      acceptedFirstMoves
-    );
-    if (!result.validChessMove || !result.nextFen) return false;
-
-    if (!result.isSolution) {
-      playChessSound('error', settings.soundEnabled);
-      setFeedback('wrong');
-      // Keep selection locked on current puzzle so explanation/retry remains visible
-      setSelectedId(activePuzzle.id);
-      const elapsed = Date.now() - solveStartRef.current;
-      void onUpdatePuzzle(recordPuzzleAttempt(activePuzzle, false, elapsed));
-      return false;
-    }
-
-    const wasCapture = (() => {
-      try {
-        const pre = new Chess(boardFen);
-        const targetPiece = pre.get(to as Square);
-        return Boolean(targetPiece) || (pre.get(from as Square)?.type === 'p' && from[0] !== to[0]);
-      } catch {
-        return false;
-      }
-    })();
-
-    setBoardFen(result.nextFen);
-    setLastMoved({ from, to });
-    const nextIdx = stepIndex + 1;
-
-    // Complete puzzle immediately if final move OR solver used a verified alternative winning move
-    if (nextIdx >= activePuzzle.solutionUci.length || result.isAlternativeSolution) {
+  const advanceAfterAcceptedMove = (
+    puzzle: ChessPuzzle,
+    lineUci: string[],
+    nextIdx: number,
+    nextFen: string,
+    wasCapture: boolean
+  ) => {
+    if (nextIdx >= lineUci.length) {
       if (wasCapture) {
         playChessSound('capture', settings.soundEnabled);
         setTimeout(() => playChessSound('success', settings.soundEnabled), 120);
@@ -267,21 +282,26 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
       }
       const elapsed = Date.now() - solveStartRef.current;
       setLastSolveMs(elapsed);
-      setStepIndex(activePuzzle.solutionUci.length);
+      setStepIndex(lineUci.length);
       setFeedback('solved');
       // Pin selectedId before updating puzzle status so filter changes do NOT skip the Solved screen!
-      setSelectedId(activePuzzle.id);
-      void onUpdatePuzzle(recordPuzzleAttempt(activePuzzle, true, elapsed));
-      return true;
+      setSelectedId(puzzle.id);
+      void onUpdatePuzzle(recordPuzzleAttempt(puzzle, true, elapsed));
+      return;
     }
 
     // Play opponent's forced reply automatically
     playChessSound(wasCapture ? 'capture' : 'move', settings.soundEnabled);
     setFeedback('correct-step');
-    const oppUci = activePuzzle.solutionUci[nextIdx];
-    setTimeout(() => {
+    const oppUci = lineUci[nextIdx];
+    const session = moveSessionRef.current;
+    setIsOpponentReplying(true);
+    oppReplyTimeoutRef.current = window.setTimeout(() => {
+      oppReplyTimeoutRef.current = null;
+      if (moveSessionRef.current !== session) return;
+      setIsOpponentReplying(false);
       try {
-        const sim = new Chess(result.nextFen!);
+        const sim = new Chess(nextFen);
         const oppMove = sim.move({
           from: oppUci.slice(0, 2) as Square,
           to: oppUci.slice(2, 4) as Square,
@@ -295,51 +315,224 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
             sim.inCheck() ? 'check' : oppMove.captured ? 'capture' : 'move',
             settings.soundEnabled
           );
+        } else {
+          setFeedback('solved');
         }
       } catch {
         setFeedback('solved');
       }
     }, 350);
+  };
+
+  const handlePuzzleMove = ({
+    from,
+    to,
+    promotion,
+  }: {
+    from: string;
+    to: string;
+    promotion?: PieceSymbol;
+  }) => {
+    if (!activePuzzle || feedback === 'solved' || isCheckingMove || isOpponentReplying) {
+      return false;
+    }
+    const currentLine = activeLineUci.length > 0 ? activeLineUci : activePuzzle.solutionUci;
+    const expectedUci = currentLine[stepIndex];
+    if (!expectedUci) return false;
+
+    const result = validatePuzzleMove(
+      boardFen,
+      from,
+      to,
+      promotion || 'q',
+      expectedUci
+    );
+    if (!result.validChessMove || !result.nextFen) return false;
+
+    const wasCapture = (() => {
+      try {
+        const pre = new Chess(boardFen);
+        const targetPiece = pre.get(to as Square);
+        return Boolean(targetPiece) || (pre.get(from as Square)?.type === 'p' && from[0] !== to[0]);
+      } catch {
+        return false;
+      }
+    })();
+
+    // Fast path: move matches the active line directly (or delivers immediate checkmate)
+    if (result.isSolution) {
+      let isImmediateMate = false;
+      try {
+        isImmediateMate = new Chess(result.nextFen).isCheckmate();
+      } catch {
+        isImmediateMate = false;
+      }
+      setBoardFen(result.nextFen);
+      setLastMoved({ from, to });
+      const nextIdx = isImmediateMate ? currentLine.length : stepIndex + 1;
+      advanceAfterAcceptedMove(activePuzzle, currentLine, nextIdx, result.nextFen, wasCapture);
+      return true;
+    }
+
+    // Verify alternative moves at ANY step with Stockfish and build full continuation
+    const session = moveSessionRef.current;
+    const currentStep = stepIndex;
+    const fenSnapshot = boardFen;
+    const nextFenSnapshot = result.nextFen;
+    const puzzleSnapshot = activePuzzle;
+
+    moveAbortRef.current?.abort();
+    const controller = new AbortController();
+    moveAbortRef.current = controller;
+    setIsCheckingMove(true);
+
+    void verifyAlternativePuzzleMove({
+      fenBefore: fenSnapshot,
+      playedUci: result.uci,
+      expectedUci,
+      playerColor: puzzleSnapshot.playerColor,
+      remainingMovesNeeded: Math.max(1, currentLine.length - currentStep),
+      preVerifiedAccepted: currentStep === 0 ? puzzleSnapshot.acceptedMovesUci : undefined,
+      analyzePosition: (opts) =>
+        stockfishService.analyzePosition({
+          ...opts,
+          signal: controller.signal,
+          useCache: true,
+        }),
+      depth: Math.min(Math.max(12, settings.defaultDepth), 16),
+    })
+      .then((verified) => {
+        if (moveSessionRef.current !== session || controller.signal.aborted) return;
+        setIsCheckingMove(false);
+
+        if (!verified.accepted) {
+          playChessSound('error', settings.soundEnabled);
+          setFeedback('wrong');
+          // Keep selection locked on current puzzle so explanation/retry remains visible
+          setSelectedId(puzzleSnapshot.id);
+          const elapsed = Date.now() - solveStartRef.current;
+          void onUpdatePuzzle(recordPuzzleAttempt(puzzleSnapshot, false, elapsed));
+          return;
+        }
+
+        const updatedLine = [...currentLine.slice(0, currentStep), ...verified.continuationUci];
+        setActiveLineUci(updatedLine);
+        setBoardFen(nextFenSnapshot);
+        setLastMoved({ from, to });
+        advanceAfterAcceptedMove(
+          puzzleSnapshot,
+          updatedLine,
+          currentStep + 1,
+          nextFenSnapshot,
+          wasCapture
+        );
+      })
+      .catch((err) => {
+        if (moveSessionRef.current !== session || controller.signal.aborted || (err as Error).name === 'AbortError') {
+          return;
+        }
+        setIsCheckingMove(false);
+        playChessSound('error', settings.soundEnabled);
+        setFeedback('wrong');
+        setSelectedId(puzzleSnapshot.id);
+        const elapsed = Date.now() - solveStartRef.current;
+        void onUpdatePuzzle(recordPuzzleAttempt(puzzleSnapshot, false, elapsed));
+      });
 
     return true;
   };
 
   const hintHighlightSquares = useMemo(() => {
     if (!activePuzzle || hintLevel < 2) return [];
-    const curUci = activePuzzle.solutionUci[stepIndex];
+    const curUci = (activeLineUci[stepIndex] ?? activePuzzle.solutionUci[stepIndex]);
     return curUci ? [curUci.slice(0, 2)] : [];
-  }, [activePuzzle, hintLevel, stepIndex]);
+  }, [activePuzzle, activeLineUci, hintLevel, stepIndex]);
 
   const hintArrows: BoardArrow[] = useMemo(() => {
     if (!activePuzzle || hintLevel < 3) return [];
-    const curUci = activePuzzle.solutionUci[stepIndex];
+    const curUci = (activeLineUci[stepIndex] ?? activePuzzle.solutionUci[stepIndex]);
     if (!curUci) return [];
     return [{ from: curUci.slice(0, 2), to: curUci.slice(2, 4), color: '#10b981', opacity: 0.9 }];
-  }, [activePuzzle, hintLevel, stepIndex]);
+  }, [activePuzzle, activeLineUci, hintLevel, stepIndex]);
+
+  const tabSwitcher = (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#272f36] pb-3">
+      <div className="flex gap-1 rounded-lg border border-[#272f36] bg-[#15191d] p-1 text-xs">
+        <button
+          type="button"
+          onClick={() => handleSelectTab('personal')}
+          className={`min-h-[36px] rounded-md px-3.5 py-2 font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            activeTab === 'personal'
+              ? 'bg-emerald-600 text-white'
+              : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          Personal Puzzles{puzzles.length > 0 ? ` (${puzzles.length})` : ''}
+        </button>
+        <button
+          type="button"
+          onClick={() => handleSelectTab('trainer')}
+          className={`min-h-[36px] rounded-md px-3.5 py-2 font-semibold whitespace-nowrap shrink-0 transition-colors ${
+            activeTab === 'trainer'
+              ? 'bg-emerald-600 text-white'
+              : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          Puzzle Trainer
+        </button>
+      </div>
+      <div className="text-xs text-slate-400">
+        {activeTab === 'personal'
+          ? 'Spaced-repetition puzzles from your analyzed games'
+          : 'Glicko-2 rated tactics · Streak & 3-Min Rush modes'}
+      </div>
+    </div>
+  );
+
+  if (activeTab === 'trainer') {
+    return (
+      <div className="space-y-5">
+        {tabSwitcher}
+        <PuzzleTrainerView
+          settings={settings}
+          initialMode={trainerMode}
+          initialThemeFilter={trainerTheme}
+          drillSession={drillSession}
+          onRouteStateChange={onTrainerRouteChange}
+          onDrillPuzzleSolved={onDrillPuzzleSolved}
+          onDismissDrill={onDismissDrill}
+          onBackToCoach={onBackToCoach}
+        />
+      </div>
+    );
+  }
 
   if (puzzles.length === 0) {
     return (
-      <div className="mx-auto max-w-2xl rounded-xl border border-[#272f36] bg-[#15191d] p-10 text-center">
-        <Sparkles className="mx-auto mb-3 h-9 w-9 text-emerald-400" />
-        <h1 className="text-xl font-bold text-white">Personalized Puzzle Trainer</h1>
-        <p className="mt-2 text-sm text-slate-400">
-          Review any game with Stockfish 19 to automatically turn your blunders, missed wins, defensive saves, and tactical oversights into personalized puzzles.
-        </p>
-        <div className="mt-6 flex flex-wrap justify-center gap-3">
-          <button
-            type="button"
-            onClick={onGoToAnalyze}
-            className="rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500"
-          >
-            Go to Game Review
-          </button>
-          <button
-            type="button"
-            onClick={() => onAddStarterPuzzles(STARTER_PRACTICE_PUZZLES)}
-            className="rounded-lg border border-[#2c353d] bg-[#0e1113] px-4 py-2.5 text-xs font-medium text-slate-200 hover:border-emerald-500"
-          >
-            Load 3 Starter Practice Puzzles
-          </button>
+      <div className="space-y-5">
+        {tabSwitcher}
+        <div className="mx-auto max-w-2xl rounded-xl border border-[#272f36] bg-[#15191d] p-10 text-center">
+          <Sparkles className="mx-auto mb-3 h-9 w-9 text-emerald-400" />
+          <h1 className="text-xl font-bold text-white">Personal Tactical Puzzles</h1>
+          <p className="mt-2 text-sm text-slate-400">
+            Review any game with Stockfish 19 to automatically turn your blunders, missed wins, defensive saves, and tactical oversights into personalized puzzles.
+          </p>
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            <button
+              type="button"
+              onClick={onGoToAnalyze}
+              className="rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 whitespace-nowrap shrink-0"
+            >
+              Go to Game Review
+            </button>
+            <button
+              type="button"
+              onClick={() => onAddStarterPuzzles(STARTER_PRACTICE_PUZZLES)}
+              className="rounded-lg border border-[#2c353d] bg-[#0e1113] px-4 py-2.5 text-xs font-medium text-slate-200 hover:border-emerald-500 whitespace-nowrap shrink-0"
+            >
+              Load 3 Starter Practice Puzzles
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -347,6 +540,7 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
 
   return (
     <div className="space-y-5">
+      {tabSwitcher}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-white">Personalized Tactical Puzzles</h1>
@@ -434,7 +628,7 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left: Solving Board */}
-        <div className="lg:col-span-6">
+        <div className="mx-auto w-full max-w-[520px] min-w-0 lg:col-span-6 lg:max-w-none">
           {activePuzzle && (
             <div className="space-y-3">
               <div className="flex items-center justify-between rounded-lg border border-[#272f36] bg-[#15191d] px-4 py-2.5 text-xs">
@@ -450,7 +644,7 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
               <Chessboard
                 fen={boardFen || activePuzzle.fen}
                 orientation={activePuzzle.playerColor}
-                interactive={feedback !== 'solved'}
+                interactive={feedback !== 'solved' && !isCheckingMove && !isOpponentReplying}
                 showCoordinates={settings.showCoordinates}
                 theme={settings.boardTheme}
                 pieceStyle={settings.pieceStyle}
@@ -480,14 +674,21 @@ export const PuzzlesPage: React.FC<PuzzlesPageProps> = ({
                 ) : null}
               </div>
 
-              {feedback === 'wrong' && (
+              {isCheckingMove && (
+                <div className="flex items-center gap-2 rounded-lg border border-[#2c353d] bg-[#0e1113] px-3 py-2.5 text-xs text-slate-300">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                  <span>Verifying alternative move with Stockfish...</span>
+                </div>
+              )}
+
+              {feedback === 'wrong' && !isCheckingMove && (
                 <div className="flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2.5 text-xs text-red-200">
                   <XCircle className="h-4 w-4 shrink-0 text-red-400" />
                   <span>Not the strongest tactical move. Try again or reveal a progressive hint.</span>
                 </div>
               )}
 
-              {feedback === 'correct-step' && (
+              {feedback === 'correct-step' && !isCheckingMove && (
                 <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-2.5 text-xs text-emerald-200">
                   Great move! Find the next follow-up in the sequence.
                 </div>

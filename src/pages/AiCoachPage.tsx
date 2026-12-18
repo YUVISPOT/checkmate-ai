@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { CheckSquare, Loader2, RefreshCw, Sparkles, Square } from 'lucide-react';
+import { CheckSquare, Loader2, Play, RefreshCw, Sparkles, Square } from 'lucide-react';
 import { computePlayerStatistics } from '../chess/stats';
-import type { ChessPuzzle, GameRecord, TrainingPlan } from '../chess/types';
+import { formatDrillThemeLabel, resolveTaskPuzzleTheme } from '../chess/trainingSessions';
+import type { ChessPuzzle, GameRecord, TrainingPlan, TrainingTask } from '../chess/types';
 import { requestTrainingPlan } from '../services/coachClient';
 
 interface AiCoachPageProps {
@@ -9,6 +10,7 @@ interface AiCoachPageProps {
   puzzles: ChessPuzzle[];
   trainingPlan: TrainingPlan | null;
   onSaveTrainingPlan: (plan: TrainingPlan) => Promise<void>;
+  onLaunchTaskDrill: (task: TrainingTask) => void;
   onNavigateToPuzzles: () => void;
   onNavigateToImport: () => void;
 }
@@ -18,6 +20,7 @@ export const AiCoachPage: React.FC<AiCoachPageProps> = ({
   puzzles,
   trainingPlan,
   onSaveTrainingPlan,
+  onLaunchTaskDrill,
   onNavigateToPuzzles,
   onNavigateToImport,
 }) => {
@@ -77,7 +80,7 @@ export const AiCoachPage: React.FC<AiCoachPageProps> = ({
             type="button"
             onClick={handleGeneratePlan}
             disabled={loading}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 whitespace-nowrap"
           >
             {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             {trainingPlan ? 'Refresh Training Plan' : 'Generate Training Plan'}
@@ -155,35 +158,59 @@ export const AiCoachPage: React.FC<AiCoachPageProps> = ({
             </div>
 
             <div className="space-y-2.5">
-              {trainingPlan.tasks.map((task) => (
-                <button
-                  key={task.id}
-                  type="button"
-                  onClick={() => handleToggleTask(task.id)}
-                  className={`flex w-full items-start gap-3 rounded-lg border p-3.5 text-left transition-colors ${
-                    task.completed
-                      ? 'border-emerald-500/30 bg-emerald-950/20 text-slate-400'
-                      : 'border-[#272f36] bg-[#0e1113] text-slate-200 hover:border-slate-500'
-                  }`}
-                >
-                  {task.completed ? (
-                    <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-                  ) : (
-                    <Square className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className={`text-sm font-semibold ${task.completed ? 'line-through' : 'text-white'}`}>
-                        {task.title}
-                      </span>
-                      <span className="font-mono text-[11px] text-slate-400">
-                        {task.category} · Target {task.targetCount}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-400">{task.description}</p>
+              {trainingPlan.tasks.map((task) => {
+                const resolvedTheme = resolveTaskPuzzleTheme(task, trainingPlan.primaryWeakness);
+                const themeLabel = formatDrillThemeLabel(resolvedTheme);
+                const progress = Math.min(task.targetCount, task.progressCount ?? 0);
+                return (
+                  <div
+                    key={task.id}
+                    data-testid={`training-task-${task.id}`}
+                    className={`flex flex-col justify-between gap-3 rounded-lg border p-3.5 transition-colors sm:flex-row sm:items-center ${
+                      task.completed
+                        ? 'border-emerald-500/30 bg-emerald-950/20 text-slate-400'
+                        : 'border-[#272f36] bg-[#0e1113] text-slate-200'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleToggleTask(task.id)}
+                      aria-label={`Mark "${task.title}" as ${task.completed ? 'incomplete' : 'completed'}`}
+                      className="flex min-w-0 flex-1 items-start gap-3 text-left"
+                    >
+                      {task.completed ? (
+                        <CheckSquare className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                      ) : (
+                        <Square className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className={`text-sm font-semibold ${task.completed ? 'line-through' : 'text-white'}`}>
+                            {task.title}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {task.category} · {themeLabel} · {progress}/{task.targetCount}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-400">{task.description}</p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onLaunchTaskDrill(task)}
+                      className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        task.completed
+                          ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                          : 'bg-emerald-600 text-white hover:bg-emerald-500'
+                      }`}
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      {task.completed ? 'Drill Again' : `Start Drill (${task.targetCount})`}
+                    </button>
                   </div>
-                </button>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>

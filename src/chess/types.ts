@@ -119,6 +119,7 @@ export interface OpeningInfo {
   eco: string;
   name: string;
   bookPly: number; // Last ply matching known ECO theory
+  bookPlies?: number[]; // 1-indexed plies matching known theory
   departurePly: number | null; // First ply leaving known theory
   firstInaccuracyPly: number | null;
   alternatives: string[];
@@ -299,6 +300,8 @@ export interface TrainingTask {
   description: string;
   targetCount: number;
   completed: boolean;
+  puzzleTheme?: string;
+  progressCount?: number;
 }
 
 export interface TrainingPlan {
@@ -323,10 +326,18 @@ export interface CoachPersona {
   accentHex: string;
   searchDepth: number;
   multiPV: number;
-  /** Probability weights across top-k Stockfish lines [1st, 2nd, 3rd, 4th] */
+  /** UCI Skill Level (0-20) sent to Stockfish when playing this persona */
+  skillLevel: number;
+  /** Target UCI_Elo when engine UCI_LimitStrength is supported and >= engine minimum */
+  uciElo?: number;
+  /** Probability weights across top-k Stockfish lines [1st, 2nd, 3rd, 4th, 5th] */
   pvWeights: number[];
   /** Maximum centipawn drop from best move allowed when picking non-top moves */
   maxSlipCp: number;
+  /** Probability of overlooking a >=2-move tactical combination */
+  missTwoMoveTacticRate?: number;
+  /** Probability of making a mild human-style inaccuracy when lines are too uniform */
+  humanErrorRate?: number;
 }
 
 export interface GameLessonItem {

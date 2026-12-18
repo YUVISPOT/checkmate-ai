@@ -16,6 +16,7 @@ import type {
   EngineLine,
   GameRecord,
   MoveClassification,
+  OpeningInfo,
 } from '../chess/types';
 import { getEffectiveDepth, stockfishService, type BatchPositionItem } from './stockfishService';
 import { normalizeWdlForColor } from './uciParser';
@@ -66,6 +67,32 @@ function getAdaptiveMovetimeMs(depth: number, adaptive: boolean): number | undef
   return 1250;
 }
 
+export function isBookMovePly(
+  ply: number,
+  opening: Pick<OpeningInfo, 'bookPly' | 'bookPlies'>,
+  hasCustomStart = false
+): boolean {
+  if (hasCustomStart) return false;
+  if (opening.bookPlies && opening.bookPlies.length > 0) {
+    return opening.bookPlies.includes(ply);
+  }
+  return opening.bookPly > 0 && ply <= opening.bookPly;
+}
+
+export function isStrictlyBookPositionIndex(
+  fenIndex: number,
+  opening: Pick<OpeningInfo, 'bookPly' | 'bookPlies'>,
+  hasCustomStart = false
+): boolean {
+  if (hasCustomStart) return false;
+  if (opening.bookPlies && opening.bookPlies.length > 0) {
+    const bookSet = new Set(opening.bookPlies);
+    if (fenIndex === 0) return bookSet.has(1);
+    return bookSet.has(fenIndex) && bookSet.has(fenIndex + 1);
+  }
+  return opening.bookPly > 0 && fenIndex < opening.bookPly;
+}
+
 export async function analyzeFullGame(params: {
   game: GameRecord;
   settings: AnalysisSettings;
@@ -77,7 +104,7 @@ export async function analyzeFullGame(params: {
   const requestedDepth = depthOverride ?? settings.defaultDepth;
   const adaptive = settings.adaptiveDepth ?? true;
   const depth = getEffectiveDepth(requestedDepth, adaptive);
-  const multiPV = Math.min(Math.max(1, settings.multiPV), 2);
+  const multiPV = Math.max(1, Math.min(4, Math.round(settings.multiPV || 1)));
   const movetimeMs = getAdaptiveMovetimeMs(depth, adaptive);
 
   stockfishService.configure({
@@ -92,6 +119,7 @@ export async function analyzeFullGame(params: {
         eco: game.headers.eco || '---',
         name: game.headers.opening || 'Custom Starting Position',
         bookPly: 0,
+        bookPlies: [],
         departurePly: 1,
         firstInaccuracyPly: null,
         alternatives: [],
@@ -105,7 +133,7 @@ export async function analyzeFullGame(params: {
   const evals: Array<EngineEvaluation | undefined> = new Array(totalPositions);
 
   const batchItems: BatchPositionItem[] = fens.map((fen, i) => {
-    const strictlyInBook = !hasCustomStart && opening.bookPly > 0 && i < opening.bookPly;
+    const strictlyInBook = isStrictlyBookPositionIndex(i, opening, hasCustomStart);
     return {
       fen,
       depth: strictlyInBook ? Math.min(depth, 10) : depth,
@@ -157,7 +185,7 @@ export async function analyzeFullGame(params: {
     const materialBefore = calculateMaterialBalance(rawMove.fenBefore);
     const materialAfter = calculateMaterialBalance(rawMove.fenAfter);
 
-    const isBook = !hasCustomStart && rawMove.ply <= opening.bookPly;
+    const isBook = isBookMovePly(rawMove.ply, opening, hasCustomStart);
 
     const provisionalWinBefore = evalToWinPercent(cpBeforeMover, mateInBeforeMover, wdlBeforeMover);
     const provisionalWinAfter = rawMove.isCheckmate

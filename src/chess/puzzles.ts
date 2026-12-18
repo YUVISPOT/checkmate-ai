@@ -188,7 +188,154 @@ export type AnalyzeFn = (opts: {
   fen: string;
   depth: number;
   multiPV: number;
+  signal?: AbortSignal;
 }) => Promise<EngineEvaluation>;
+
+/**
+ * Verifies an alternative player move at any step of a puzzle using Stockfish,
+ * returning whether the move preserves the tactical/defensive objective and the
+ * full remaining continuation line (ending on a player move or game-over).
+ */
+export async function verifyAlternativePuzzleMove(params: {
+  fenBefore: string;
+  playedUci: string;
+  expectedUci: string;
+  playerColor: GameRecord['playerPerspective'];
+  remainingMovesNeeded: number;
+  preVerifiedAccepted?: string[];
+  analyzePosition: AnalyzeFn;
+  depth?: number;
+}): Promise<{
+  accepted: boolean;
+  continuationUci: string[];
+}> {
+  const {
+    fenBefore,
+    playedUci,
+    expectedUci,
+    playerColor,
+    remainingMovesNeeded,
+    preVerifiedAccepted,
+    analyzePosition,
+    depth = 14,
+  } = params;
+
+  const sim = new Chess(fenBefore);
+  let nextFen: string;
+  try {
+    const moveRes = sim.move({
+      from: playedUci.slice(0, 2) as Square,
+      to: playedUci.slice(2, 4) as Square,
+      promotion: (playedUci[4] as PieceSymbol) || 'q',
+    });
+    if (!moveRes) {
+      return { accepted: false, continuationUci: [] };
+    }
+    if (sim.isCheckmate()) {
+      return { accepted: true, continuationUci: [playedUci] };
+    }
+    nextFen = sim.fen();
+  } catch {
+    return { accepted: false, continuationUci: [] };
+  }
+
+  const targetLength = Math.max(1, remainingMovesNeeded);
+  const isPreVerified = Boolean(
+    playedUci === expectedUci || preVerifiedAccepted?.includes(playedUci)
+  );
+
+  const evalBefore = await analyzePosition({
+    fen: fenBefore,
+    depth,
+    multiPV: 3,
+  });
+
+  const moverSign = playerColor === 'w' ? 1 : -1;
+  const topLine = evalBefore.lines[0];
+  const topCp = (topLine?.scoreCp ?? evalBefore.scoreCp ?? 0) * moverSign;
+  const rawTopMate = topLine ? topLine.mateIn : evalBefore.mateIn;
+  const topMate = rawTopMate !== null ? rawTopMate * moverSign : null;
+
+  const matchedLine = evalBefore.lines.find((l) => l.pvUci[0] === playedUci);
+  let altCp = 0;
+  let altMate: number | null = null;
+  let afterPvUci: string[] = [];
+
+  if (matchedLine) {
+    altCp = (matchedLine.scoreCp ?? 0) * moverSign;
+    altMate = matchedLine.mateIn !== null ? matchedLine.mateIn * moverSign : null;
+    afterPvUci = matchedLine.pvUci.slice(1);
+  } else if (sim.isDraw()) {
+    altCp = 0;
+    altMate = null;
+    afterPvUci = [];
+  } else {
+    const evalAfter = await analyzePosition({
+      fen: nextFen,
+      depth: Math.max(12, depth - 1),
+      multiPV: 1,
+    });
+    altCp = (evalAfter.scoreCp ?? 0) * moverSign;
+    altMate = evalAfter.mateIn !== null ? evalAfter.mateIn * moverSign : null;
+    afterPvUci =
+      evalAfter.lines[0]?.pvUci ||
+      (evalAfter.bestMoveUci ? [evalAfter.bestMoveUci] : []);
+  }
+
+  let accepted = isPreVerified;
+  if (!accepted) {
+    if (altMate !== null && altMate > 0) {
+      accepted = true;
+    } else if (topMate !== null && topMate > 0) {
+      accepted = false;
+    } else if (topCp > 120) {
+      accepted = topCp - altCp <= 55 && altCp >= 110;
+    } else {
+      accepted = topCp - altCp <= 50 && altCp >= -100;
+    }
+  }
+
+  if (!accepted) {
+    return { accepted: false, continuationUci: [] };
+  }
+
+  const continuationUci: string[] = [playedUci];
+  let pvQueue = [...afterPvUci];
+
+  while (continuationUci.length < targetLength && !sim.isGameOver()) {
+    if (pvQueue.length === 0) {
+      const extEval = await analyzePosition({
+        fen: sim.fen(),
+        depth: Math.max(12, depth - 2),
+        multiPV: 1,
+      });
+      const extPv =
+        extEval.lines[0]?.pvUci ||
+        (extEval.bestMoveUci ? [extEval.bestMoveUci] : []);
+      if (extPv.length === 0) break;
+      pvQueue = [...extPv];
+    }
+
+    const nextUci = pvQueue.shift()!;
+    try {
+      const stepMove = sim.move({
+        from: nextUci.slice(0, 2) as Square,
+        to: nextUci.slice(2, 4) as Square,
+        promotion: (nextUci[4] as PieceSymbol) || undefined,
+      });
+      if (!stepMove) break;
+      continuationUci.push(`${stepMove.from}${stepMove.to}${stepMove.promotion || ''}`);
+    } catch {
+      break;
+    }
+  }
+
+  while (continuationUci.length > 1 && continuationUci.length % 2 === 0 && !sim.isGameOver()) {
+    continuationUci.pop();
+  }
+
+  return { accepted: true, continuationUci };
+}
 
 /**
  * Re-verifies a puzzle at higher Stockfish depth across the full multi-move sequence,

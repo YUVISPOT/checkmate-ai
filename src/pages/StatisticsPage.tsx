@@ -12,6 +12,7 @@ import {
 } from 'recharts';
 import { computePlayerStatistics } from '../chess/stats';
 import type { GameRecord } from '../chess/types';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 
 interface StatisticsPageProps {
   games: GameRecord[];
@@ -183,82 +184,100 @@ export const StatisticsPage: React.FC<StatisticsPageProps> = ({ games, onGoToImp
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="rounded-xl border border-[#272f36] bg-[#15191d] p-5 lg:col-span-4">
           <h2 className="mb-3 text-sm font-semibold text-white">Estimated Accuracy Trend</h2>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={stats.timeline}>
-                <CartesianGrid stroke="#222930" strokeDasharray="3 3" />
-                <XAxis dataKey="index" tick={{ fill: '#64748b', fontSize: 11 }} />
-                <YAxis domain={[0, 100]} tick={{ fill: '#64748b', fontSize: 11 }} width={32} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0e1113',
-                    borderColor: '#2c353d',
-                    fontSize: '12px',
-                    color: '#f8fafc',
-                  }}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="accuracy"
-                  name="Accuracy %"
-                  stroke="#10b981"
-                  strokeWidth={2}
-                  dot={{ r: 3, fill: '#10b981' }}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          <ErrorBoundary
+            compact
+            title="Accuracy Chart Unavailable"
+            resetKey={`acc_${stats.timeline.length}`}
+          >
+            <div className="h-56 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={stats.timeline}>
+                  <CartesianGrid stroke="#222930" strokeDasharray="3 3" />
+                  <XAxis dataKey="index" tick={{ fill: '#64748b', fontSize: 11 }} />
+                  <YAxis domain={[0, 100]} tick={{ fill: '#64748b', fontSize: 11 }} width={32} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0e1113',
+                      borderColor: '#2c353d',
+                      fontSize: '12px',
+                      color: '#f8fafc',
+                    }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="accuracy"
+                    name="Accuracy %"
+                    stroke="#10b981"
+                    strokeWidth={2}
+                    dot={{ r: 3, fill: '#10b981' }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </ErrorBoundary>
         </div>
 
         <div className="rounded-xl border border-[#272f36] bg-[#15191d] p-5 lg:col-span-4">
           <h2 className="mb-3 text-sm font-semibold text-white">ACPL Trend (Lower is Better)</h2>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={stats.acplTrend}>
-                <CartesianGrid stroke="#222930" strokeDasharray="3 3" />
-                <XAxis dataKey="index" tick={{ fill: '#64748b', fontSize: 11 }} />
-                <YAxis tick={{ fill: '#64748b', fontSize: 11 }} width={34} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0e1113',
-                    borderColor: '#2c353d',
-                    fontSize: '12px',
-                    color: '#f8fafc',
-                  }}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="acpl"
-                  name="ACPL (cp)"
-                  stroke="#38bdf8"
-                  strokeWidth={2}
-                  dot={{ r: 3, fill: '#38bdf8' }}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          <ErrorBoundary
+            compact
+            title="ACPL Chart Unavailable"
+            resetKey={`acpl_${stats.acplTrend.length}`}
+          >
+            <div className="h-56 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={stats.acplTrend}>
+                  <CartesianGrid stroke="#222930" strokeDasharray="3 3" />
+                  <XAxis dataKey="index" tick={{ fill: '#64748b', fontSize: 11 }} />
+                  <YAxis tick={{ fill: '#64748b', fontSize: 11 }} width={34} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0e1113',
+                      borderColor: '#2c353d',
+                      fontSize: '12px',
+                      color: '#f8fafc',
+                    }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="acpl"
+                    name="ACPL (cp)"
+                    stroke="#38bdf8"
+                    strokeWidth={2}
+                    dot={{ r: 3, fill: '#38bdf8' }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </ErrorBoundary>
         </div>
 
         <div className="rounded-xl border border-[#272f36] bg-[#15191d] p-5 lg:col-span-4">
           <h2 className="mb-3 text-sm font-semibold text-white">Errors by Game Phase</h2>
-          <div className="h-56 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={phaseWeaknessChart}>
-                <CartesianGrid stroke="#222930" strokeDasharray="3 3" />
-                <XAxis dataKey="phase" tick={{ fill: '#94a3b8', fontSize: 11 }} />
-                <YAxis tick={{ fill: '#64748b', fontSize: 11 }} width={30} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0e1113',
-                    borderColor: '#2c353d',
-                    fontSize: '12px',
-                    color: '#f8fafc',
-                  }}
-                />
-                <Bar dataKey="errors" name="Inaccuracies + Mistakes + Blunders" fill="#f97316" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <ErrorBoundary
+            compact
+            title="Phase Chart Unavailable"
+            resetKey={`phase_${stats.analyzedGames}`}
+          >
+            <div className="h-56 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={phaseWeaknessChart}>
+                  <CartesianGrid stroke="#222930" strokeDasharray="3 3" />
+                  <XAxis dataKey="phase" tick={{ fill: '#94a3b8', fontSize: 11 }} />
+                  <YAxis tick={{ fill: '#64748b', fontSize: 11 }} width={30} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0e1113',
+                      borderColor: '#2c353d',
+                      fontSize: '12px',
+                      color: '#f8fafc',
+                    }}
+                  />
+                  <Bar dataKey="errors" name="Inaccuracies + Mistakes + Blunders" fill="#f97316" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </ErrorBoundary>
         </div>
       </div>
 

@@ -55,16 +55,16 @@ export function buildEngineFallbackExplanation(
 
   let explanation = '';
   if (move.classification === 'Book') {
-    explanation = `${move.san} keeps you inside standard opening theory, maintaining balanced development and central control.`;
+    explanation = `${move.san} is classified as ${move.classification} with Stockfish top line ${bestLine}.`;
   } else if (move.cpLoss <= 15) {
-    explanation = `${move.san} matches Stockfish's top choice (${move.bestMoveSan}), keeping your position solid with an evaluation of ${(move.cpAfter / 100).toFixed(2)} pawns from your perspective.`;
+    explanation = `${move.san} (${move.classification}) aligns closely with Stockfish's top choice ${move.bestMoveSan} (${bestLine}), evaluating at ${(move.cpAfter / 100).toFixed(2)} pawns.`;
   } else {
     if (level === 'beginner') {
-      explanation = `Playing ${move.san} gave away about ${cpDelta} pawns of advantage. ${motifText || `Instead, ${move.bestMoveSan} kept your pieces safer and more active.`} Look at the continuation ${bestLine} to see the stronger plan.`;
+      explanation = `${move.san} is a ${move.classification} costing ${cpDelta} pawns. ${motifText || `Stockfish recommends ${move.bestMoveSan} (${bestLine}).`}`;
     } else if (level === 'intermediate') {
-      explanation = `${move.san} is a ${move.classification.toLowerCase()} costing ${move.cpLoss} centipawns (${move.winPctLoss.toFixed(1)}% win probability). ${motifText || `Stockfish prefers ${move.bestMoveSan} with the line ${bestLine}.`}`;
+      explanation = `${move.san} is a ${move.classification} losing ${move.cpLoss} cp. ${motifText || `Stockfish's top line is ${bestLine}.`}`;
     } else {
-      explanation = `Eval shifts from ${(move.cpBefore / 100).toFixed(2)} to ${(move.cpAfter / 100).toFixed(2)} (${move.cpLoss}cp loss) in the ${move.phase}. ${motifText || ''} Top engine PV from the prior position: ${bestLine}.`;
+      explanation = `${move.san} (${move.classification}): eval moves from ${(move.cpBefore / 100).toFixed(2)} to ${(move.cpAfter / 100).toFixed(2)} (${move.cpLoss} cp loss). ${motifText || ''} Top Stockfish line: ${bestLine}.`;
     }
   }
 
@@ -73,18 +73,14 @@ export function buildEngineFallbackExplanation(
   }
 
   const opponentThreats =
-    move.cpLoss >= 50 && oppReply
-      ? `After ${move.san}, the opponent's sharpest reply begins with ${oppReply}.`
-      : oppReply
-        ? `Main opponent resource to watch is ${oppReply}.`
-        : 'No immediate tactical refutation exists after this move.';
+    oppReply
+      ? `Stockfish refutation PV: ${oppReply}.`
+      : 'No forcing refutation PV reported by Stockfish.';
 
   const positionalPlan =
-    move.phase === 'opening'
-      ? 'Complete minor-piece development, contest the central squares (e4/d4/e5/d5), and castle before launching wing attacks.'
-      : move.phase === 'endgame'
-        ? 'Centralize your king, activate rooks behind passed pawns, and calculate pawn breakthroughs precisely.'
-        : 'Coordinate your pieces toward weak squares and neutralize opponent counterplay before pushing forward.';
+    move.bestMoveSan && move.bestMoveSan !== move.san
+      ? `Stockfish prefers ${bestLine} over ${move.san}.`
+      : `Top Stockfish continuation: ${bestLine}.`;
 
   const candidateComparisons: CoachCandidateComparison[] = move.evalBefore.lines
     .slice(0, 3)
@@ -124,33 +120,55 @@ export function buildEngineFallbackExplanation(
     tacticalIdea:
       move.tacticalMotifs[0]?.description ||
       (move.bestMoveSan !== move.san
-        ? `Engine recommends ${move.bestMoveSan} (${bestLine}).`
-        : `Maintains optimal piece coordination (${bestLine}).`),
+        ? `Top Stockfish move is ${move.bestMoveSan} (${bestLine}).`
+        : `Follows Stockfish top line (${bestLine}).`),
     opponentThreats,
     positionalPlan,
     candidateComparisons,
     validatedVariations,
     suggestedFocus:
-      move.phase === 'opening'
-        ? 'Control the center, develop minor pieces before the queen, and castle early.'
-        : move.phase === 'endgame'
-          ? 'Activate your king, push passed pawns, and calculate pawn races precisely.'
-          : 'Run a quick blunder check for checks, captures, and undefended pieces before moving.',
-    validatedMoves: [move.bestMoveSan],
+      move.tacticalMotifs[0]?.type
+        ? `Detected tactic: ${move.tacticalMotifs[0].type} (${move.tacticalMotifs[0].description}).`
+        : oppReply
+          ? `Watch the Stockfish refutation line starting with ${move.evalAfter.lines[0]?.pvSan[0] || move.evalAfter.bestMoveSan}.`
+          : `Compare ${move.bestMoveSan} against ${move.san}.`,
+    validatedMoves: move.bestMoveSan ? [move.bestMoveSan] : [],
     source: 'engine-fallback',
   };
 }
 
 export function buildEngineFallbackTrainingPlan(stats: PlayerStatistics): TrainingPlan {
-  const topWeakness = stats.weaknesses.tacticalWeaknesses[0]?.name || 'Tactical Calculation';
+  const topWeakness = stats.weaknesses.tacticalWeaknesses[0]?.name || 'Hanging Piece';
   const worstOp = stats.worstOpening
     ? `Review your ${stats.worstOpening.eco} (${stats.worstOpening.name}) games (${stats.worstOpening.winRate}% score).`
     : 'Build a consistent repertoire for both White and Black.';
 
-  const phaseFocus =
-    stats.weaknesses.endgameIssues >= stats.weaknesses.openingIssues
-      ? 'Endgame Technique'
-      : 'Opening Principles';
+  const phaseIsEndgame = stats.weaknesses.endgameIssues >= stats.weaknesses.openingIssues;
+  const phaseFocus = phaseIsEndgame ? 'Endgame' : 'Opening';
+  const phaseTheme = phaseIsEndgame ? 'endgame' : 'opening';
+
+  const normalizedWeakness = topWeakness.toLowerCase();
+  let primaryTheme = 'hangingPiece';
+  let primaryThemeSlug = 'hanging-piece';
+  if (normalizedWeakness.includes('fork')) {
+    primaryTheme = 'fork';
+    primaryThemeSlug = 'fork';
+  } else if (normalizedWeakness.includes('pin')) {
+    primaryTheme = 'pin';
+    primaryThemeSlug = 'pin';
+  } else if (normalizedWeakness.includes('skewer')) {
+    primaryTheme = 'skewer';
+    primaryThemeSlug = 'skewer';
+  } else if (normalizedWeakness.includes('back rank')) {
+    primaryTheme = 'backRankMate';
+    primaryThemeSlug = 'back-rank mate';
+  } else if (normalizedWeakness.includes('mate')) {
+    primaryTheme = 'mateIn2';
+    primaryThemeSlug = 'checkmate';
+  } else if (normalizedWeakness.includes('discovered')) {
+    primaryTheme = 'discoveredAttack';
+    primaryThemeSlug = 'discovered-attack';
+  }
 
   return {
     id: `plan_${Date.now()}`,
@@ -159,41 +177,49 @@ export function buildEngineFallbackTrainingPlan(stats: PlayerStatistics): Traini
     summary:
       stats.analyzedGames > 0
         ? `Across ${stats.analyzedGames} analyzed games (${stats.avgAccuracy}% avg accuracy, ${stats.avgAcpl} ACPL), your biggest opportunity is reducing ${topWeakness.toLowerCase()} errors (${stats.blundersPerGame} blunders/game).`
-        : 'Import and analyze at least one game to unlock weakness-tailored training metrics. Meanwhile, practice core tactical motifs below.',
+        : 'Import and analyze at least one game to unlock weakness-tailored training metrics. Meanwhile, practice targeted tactical drills below.',
     primaryWeakness: topWeakness,
     openingRecommendation: worstOp,
     tasks: [
       {
         id: 'task_puzzles',
-        title: 'Solve 5 Mistake-Based Puzzles',
+        title: `Drill 5 ${primaryThemeSlug} puzzles`,
         category: 'Tactics',
-        description: `Practice puzzles extracted directly from your ${topWeakness.toLowerCase()} moments.`,
+        description: `Launch a pre-filtered ${topWeakness.toLowerCase()} session in Puzzle Trainer and auto-complete this task.`,
         targetCount: 5,
         completed: false,
+        puzzleTheme: primaryTheme,
+        progressCount: 0,
       },
       {
         id: 'task_blunder_check',
-        title: 'Pre-Move Blunder Audit',
+        title: 'Drill 3 Checkmate & Fork Tactics',
         category: 'Calculation',
-        description: 'Check every candidate move for hanging pieces and opponent checks before playing.',
+        description: 'Sharpen your forcing-move scan by solving 3 multi-move tactical shots.',
         targetCount: 3,
         completed: false,
+        puzzleTheme: 'fork',
+        progressCount: 0,
       },
       {
         id: 'task_opening',
-        title: 'Opening Theory Review',
+        title: 'Drill 3 Opening Tactic Puzzles',
         category: 'Opening',
         description: worstOp,
-        targetCount: 1,
+        targetCount: 3,
         completed: false,
+        puzzleTheme: 'opening',
+        progressCount: 0,
       },
       {
         id: 'task_phase',
-        title: `${phaseFocus} Drill`,
-        category: stats.weaknesses.endgameIssues >= stats.weaknesses.openingIssues ? 'Endgame' : 'Opening',
-        description: 'Replay critical turning points from your recent games using Stockfish variations.',
-        targetCount: 2,
+        title: `Drill 3 ${phaseFocus} Puzzles`,
+        category: phaseIsEndgame ? 'Endgame' : 'Opening',
+        description: `Build conversion precision with 3 rated ${phaseFocus.toLowerCase()} tactical positions.`,
+        targetCount: 3,
         completed: false,
+        puzzleTheme: phaseTheme,
+        progressCount: 0,
       },
     ],
   };

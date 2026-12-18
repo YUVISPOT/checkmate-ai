@@ -31,6 +31,17 @@ interface ChessboardProps {
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
+export const DRAG_THRESHOLD_PX = 6;
+
+export function hasExceededDragThreshold(
+  startX: number,
+  startY: number,
+  currentX: number,
+  currentY: number,
+  threshold = DRAG_THRESHOLD_PX
+): boolean {
+  return Math.hypot(currentX - startX, currentY - startY) >= threshold;
+}
 
 export const Chessboard: React.FC<ChessboardProps> = ({
   fen,
@@ -46,6 +57,15 @@ export const Chessboard: React.FC<ChessboardProps> = ({
   onMove,
 }) => {
   const boardRef = useRef<HTMLDivElement>(null);
+  const pointerSessionRef = useRef<{
+    pointerId: number;
+    from: Square;
+    piece: { type: PieceSymbol; color: PieceColor };
+    startX: number;
+    startY: number;
+    isDragging: boolean;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
   const [dragState, setDragState] = useState<{
     from: Square;
@@ -64,6 +84,11 @@ export const Chessboard: React.FC<ChessboardProps> = ({
   const [pendingPromotion, setPendingPromotion] = useState<{ from: Square; to: Square; color: PieceColor } | null>(null);
 
   useEffect(() => {
+    setSelectedSquare(null);
+    setDragState(null);
+    setPendingPromotion(null);
+    pointerSessionRef.current = null;
+    suppressNextClickRef.current = false;
     setUserArrows([]);
     setUserHighlights([]);
     setRightDrag(null);
@@ -160,6 +185,10 @@ export const Chessboard: React.FC<ChessboardProps> = ({
 
   const handleSquareClick = (sq: Square) => {
     if (!interactive) return;
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     if (selectedSquare === sq) {
       setSelectedSquare(null);
       return;
@@ -208,19 +237,15 @@ export const Chessboard: React.FC<ChessboardProps> = ({
     const piece = chess.get(sq);
     if (!piece || piece.color !== turn) return;
 
-    // Allow click-to-move if another square was already selected and this isn't own piece (handled above)
-    setSelectedSquare(sq);
-    setDragState({
+    // Defer selection/drag activation until either click completes (<6px) or drag threshold (>=6px) is crossed
+    pointerSessionRef.current = {
+      pointerId: e.pointerId,
       from: sq,
       piece: { type: piece.type, color: piece.color },
-      x: e.clientX,
-      y: e.clientY,
-    });
-    try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    } catch {
-      // Synthetic pointer events may not have an active pointerId
-    }
+      startX: e.clientX,
+      startY: e.clientY,
+      isDragging: false,
+    };
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
@@ -230,7 +255,29 @@ export const Chessboard: React.FC<ChessboardProps> = ({
         setRightDrag((prev) => (prev ? { ...prev, current: sq } : null));
       }
     }
-    if (!dragState) return;
+    const session = pointerSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+
+    if (!session.isDragging) {
+      if (!hasExceededDragThreshold(session.startX, session.startY, e.clientX, e.clientY)) {
+        return;
+      }
+      session.isDragging = true;
+      setSelectedSquare(session.from);
+      setDragState({
+        from: session.from,
+        piece: session.piece,
+        x: e.clientX,
+        y: e.clientY,
+      });
+      try {
+        boardRef.current?.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic pointer events may not have an active pointerId
+      }
+      return;
+    }
+
     setDragState((prev) => (prev ? { ...prev, x: e.clientX, y: e.clientY } : null));
   };
 
@@ -252,12 +299,50 @@ export const Chessboard: React.FC<ChessboardProps> = ({
       }
     }
 
-    if (!dragState) return;
+    const session = pointerSessionRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+    pointerSessionRef.current = null;
+
+    if (!session.isDragging) {
+      return;
+    }
+
+    suppressNextClickRef.current = true;
+    window.setTimeout(() => {
+      suppressNextClickRef.current = false;
+    }, 50);
+
+    try {
+      if (boardRef.current?.hasPointerCapture(session.pointerId)) {
+        boardRef.current.releasePointerCapture(session.pointerId);
+      }
+    } catch {
+      // Ignore capture release errors
+    }
+
     const targetSq = getSquareFromPointer(e.clientX, e.clientY);
-    if (targetSq && targetSq !== dragState.from) {
-      tryExecuteMove(dragState.from, targetSq);
+    if (targetSq && targetSq !== session.from) {
+      tryExecuteMove(session.from, targetSq);
     }
     setDragState(null);
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent) => {
+    if (rightDrag) {
+      setRightDrag(null);
+    }
+    const session = pointerSessionRef.current;
+    if (session && session.pointerId === e.pointerId) {
+      pointerSessionRef.current = null;
+      setDragState(null);
+    }
+    try {
+      if (boardRef.current?.hasPointerCapture(e.pointerId)) {
+        boardRef.current.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore capture release errors
+    }
   };
 
   return (
@@ -277,10 +362,11 @@ export const Chessboard: React.FC<ChessboardProps> = ({
     >
       <div
         ref={boardRef}
-        className="grid h-full w-full grid-cols-8 grid-rows-8 overflow-hidden rounded-md border border-[#2c353d] shadow-lg"
+        className="grid h-full w-full touch-none grid-cols-8 grid-rows-8 overflow-hidden rounded-md border border-[#2c353d] shadow-lg"
         onPointerDown={handleBoardPointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
       >
         {displayRanks.map((rank, rIdx) =>
           displayFiles.map((file, fIdx) => {

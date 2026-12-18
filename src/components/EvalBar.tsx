@@ -9,6 +9,7 @@ interface EvalBarProps {
   orientation: PieceColor;
   heightClass?: string;
   isLive?: boolean;
+  masked?: boolean;
 }
 
 export const EvalBar: React.FC<EvalBarProps> = ({
@@ -18,6 +19,7 @@ export const EvalBar: React.FC<EvalBarProps> = ({
   orientation,
   heightClass = 'h-full',
   isLive = false,
+  masked = false,
 }) => {
   const whitePct = evalToWinPercent(scoreCpWhite, mateInWhite, wdlWhite);
   const label = formatEval(scoreCpWhite, mateInWhite);
@@ -29,9 +31,23 @@ export const EvalBar: React.FC<EvalBarProps> = ({
   // When orientation is 'w', White is at bottom. When 'b', White is at top.
   const whiteHeight = `${Math.max(4, Math.min(96, whitePct))}%`;
 
+  if (masked) {
+    return (
+      <div
+        className={`relative flex w-6 sm:w-8 shrink-0 flex-col items-center justify-center overflow-hidden rounded border border-[#272f36] bg-[#1a1f24] select-none ${heightClass}`}
+        aria-label="Evaluation hidden during challenge"
+        title="Evaluation hidden — find a better move"
+        data-testid="eval-bar-masked"
+      >
+        <div className="h-px w-full bg-[#2c353d]" />
+        <span className="absolute font-mono text-xs font-bold text-slate-500">?</span>
+      </div>
+    );
+  }
+
   return (
     <div
-      className={`relative flex w-8 shrink-0 flex-col overflow-hidden rounded border border-[#272f36] bg-[#1a1f24] select-none ${heightClass}`}
+      className={`relative flex w-6 sm:w-8 shrink-0 flex-col overflow-hidden rounded border border-[#272f36] bg-[#1a1f24] select-none ${heightClass}`}
       aria-label={`Engine evaluation ${label}`}
       title={`Evaluation: ${label}${wdlTooltip}`}
     >

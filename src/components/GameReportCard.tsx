@@ -242,7 +242,7 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
 
       {/* Players, Accuracy & ACPL Row */}
       <div className="space-y-2 border-b border-[#272f36] pb-3">
-        <div className="grid grid-cols-[1fr_88px_24px_88px] items-center gap-2 text-center">
+        <div className="grid grid-cols-[1fr_64px_20px_64px] sm:grid-cols-[1fr_88px_24px_88px] items-center gap-1.5 sm:gap-2 text-center">
           <span className="text-left text-xs font-medium text-slate-400">Players</span>
           <span className="truncate text-xs font-semibold text-white" title={game.headers.white}>
             {game.headers.white}
@@ -253,7 +253,7 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-[1fr_88px_24px_88px] items-center gap-2 text-center">
+        <div className="grid grid-cols-[1fr_64px_20px_64px] sm:grid-cols-[1fr_88px_24px_88px] items-center gap-1.5 sm:gap-2 text-center">
           <div className="text-left">
             <div className="text-xs font-medium text-slate-300">Accuracy</div>
             <div className="text-[10px] text-slate-500">Avg Centipawn Loss</div>
@@ -287,7 +287,7 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
           return (
             <div
               key={row.key}
-              className="grid grid-cols-[1fr_88px_24px_88px] items-center gap-2 text-center text-xs"
+              className="grid grid-cols-[1fr_64px_20px_64px] sm:grid-cols-[1fr_88px_24px_88px] items-center gap-1.5 sm:gap-2 text-center text-xs"
             >
               <span className="text-left font-medium text-slate-300">{row.label}</span>
               {wCount > 0 ? (
@@ -348,7 +348,7 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
       </div>
 
       {/* Game Rating Row */}
-      <div className="grid grid-cols-[1fr_88px_24px_88px] items-center gap-2 text-center">
+      <div className="grid grid-cols-[1fr_64px_20px_64px] sm:grid-cols-[1fr_88px_24px_88px] items-center gap-1.5 sm:gap-2 text-center">
         <span className="text-left text-xs font-medium text-slate-300">Game Rating</span>
         <div className="rounded-md bg-slate-100 py-1 font-mono text-sm font-extrabold text-[#111827] tabular-nums">
           {whiteRating}
@@ -411,7 +411,7 @@ export const GameReportCard: React.FC<GameReportCardProps> = ({
           {phaseInsights.map((row) => (
             <div
               key={row.key}
-              className="grid grid-cols-[1fr_88px_24px_88px] items-center gap-2 text-center text-xs"
+              className="grid grid-cols-[1fr_64px_20px_64px] sm:grid-cols-[1fr_88px_24px_88px] items-center gap-1.5 sm:gap-2 text-center text-xs"
             >
               <span className="text-left font-medium text-slate-300">{row.label}</span>
               <div className="flex flex-col items-center">

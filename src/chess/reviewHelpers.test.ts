@@ -1,16 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Chess } from 'chess.js';
+import { Chess, type Square } from 'chess.js';
+import {
+  buildGroundedMoveSet,
+  filterInventedMovesFromProse,
+  validateVariationAgainstStockfish,
+} from './coachGrounding';
 import {
   buildEvalChartSeries,
   buildFollowUpSequence,
+  buildRetryHints,
   computeCapturedPieces,
+  computeTopRecurringWeaknesses,
   evaluateRetryAttempt,
+  extractCriticalMoments,
   extractKeyTurningPoints,
+  isCriticalMomentClassification,
   isKeyMomentClassification,
+  isMistakeReviewClassification,
   isRetryableClassification,
+  verifyRetryMoveWithStockfish,
 } from './reviewHelpers';
-import type { AnalyzedMove, MoveClassification } from './types';
+import type { AnalyzedMove, GameRecord, MoveClassification } from './types';
 
 function makeAnalyzedMove(overrides: Partial<AnalyzedMove>): AnalyzedMove {
   const startFen = new Chess().fen();
@@ -112,6 +123,284 @@ test('classification flags for key moments and retryable moves', () => {
   assert.equal(isKeyMomentClassification('Brilliant'), true);
   assert.equal(isKeyMomentClassification('Great'), true);
   assert.equal(isKeyMomentClassification('Best'), false);
+});
+
+test('extractCriticalMoments includes only Brilliant, Great, Mistake, Blunder, and Missed Win', () => {
+  const allClassifications: MoveClassification[] = [
+    'Book',
+    'Best',
+    'Excellent',
+    'Good',
+    'Inaccuracy',
+    'Great',
+    'Mistake',
+    'Brilliant',
+    'Blunder',
+    'Missed Win',
+  ];
+  const moves = allClassifications.map((classification, idx) =>
+    makeAnalyzedMove({ ply: idx + 1, classification })
+  );
+
+  const critical = extractCriticalMoments(moves);
+  assert.deepEqual(
+    critical.map((m) => m.classification),
+    ['Great', 'Mistake', 'Brilliant', 'Blunder', 'Missed Win']
+  );
+  assert.equal(isCriticalMomentClassification('Inaccuracy'), false);
+  assert.equal(isMistakeReviewClassification('Great'), false);
+  assert.equal(isMistakeReviewClassification('Missed Win'), true);
+});
+
+test('buildRetryHints returns 2 distinct hints identifying piece and origin square', () => {
+  const move = makeAnalyzedMove({
+    bestMoveUci: 'g1f3',
+    bestMoveSan: 'Nf3',
+    tacticalMotifs: [
+      { type: 'Fork', description: 'Knights can leap toward central outpost.', squares: ['f3'], severity: 'warning' },
+    ],
+  });
+  const [hint1, hint2] = buildRetryHints(move);
+  assert.ok(hint1.toLowerCase().includes('knight'));
+  assert.ok(hint1.toLowerCase().includes('fork'));
+  assert.ok(hint2.toUpperCase().includes('G1'));
+  assert.notEqual(hint1, hint2);
+});
+
+test('verifyRetryMoveWithStockfish accepts <=25cp alternatives and rejects >25cp drops', async () => {
+  const chess = new Chess();
+  const fenBefore = chess.fen();
+  chess.move('e4');
+  const fenAfterE4 = chess.fen();
+
+  const blunderMove = makeAnalyzedMove({
+    fenBefore,
+    san: 'g4',
+    uci: 'g2g4',
+    bestMoveUci: 'd2d4',
+    bestMoveSan: 'd4',
+    classification: 'Blunder',
+    cpBefore: 35,
+    cpAfter: -310,
+    cpLoss: 345,
+  });
+
+  // Exact best move resolves immediately without calling Stockfish
+  let called = false;
+  const exactRes = await verifyRetryMoveWithStockfish({
+    move: blunderMove,
+    attemptUci: 'd2d4',
+    attemptSan: 'd4',
+    fenAfterAttempt: fenAfterE4,
+    analyzePosition: async () => {
+      called = true;
+      throw new Error('should not call');
+    },
+  });
+  assert.equal(exactRes.solved, true);
+  assert.equal(called, false);
+
+  // Original mistake rejected immediately
+  const mistakeRes = await verifyRetryMoveWithStockfish({
+    move: blunderMove,
+    attemptUci: 'g2g4',
+    attemptSan: 'g4',
+    fenAfterAttempt: fenAfterE4,
+    analyzePosition: async () => {
+      called = true;
+      throw new Error('should not call');
+    },
+  });
+  assert.equal(mistakeRes.solved, false);
+  assert.equal(called, false);
+
+  // Alternative within 25cp accepted by live Stockfish
+  const altGood = await verifyRetryMoveWithStockfish({
+    move: blunderMove,
+    attemptUci: 'e2e4',
+    attemptSan: 'e4',
+    fenAfterAttempt: fenAfterE4,
+    analyzePosition: async () => ({
+      fen: fenAfterE4,
+      depth: 14,
+      nodes: 12000,
+      nps: 60000,
+      bestMoveUci: 'e7e5',
+      bestMoveSan: 'e5',
+      scoreCp: 15, // cpBefore=35 => 35 - 15 = 20 cp loss <= 25
+      mateIn: null,
+      lines: [
+        {
+          multipv: 1,
+          depth: 14,
+          nodes: 12000,
+          nps: 60000,
+          scoreCp: 15,
+          mateIn: null,
+          pvUci: ['e7e5', 'g1f3'],
+          pvSan: ['e5', 'Nf3'],
+        },
+      ],
+      engineName: 'Stockfish 19 WASM',
+      timestamp: 0,
+    }),
+  });
+  assert.equal(altGood.solved, true);
+  assert.equal(altGood.cpLoss, 20);
+
+  // Alternative >25cp rejected with refutation PV
+  const altBad = await verifyRetryMoveWithStockfish({
+    move: blunderMove,
+    attemptUci: 'f2f3',
+    attemptSan: 'f3',
+    fenAfterAttempt: fenAfterE4,
+    analyzePosition: async () => ({
+      fen: fenAfterE4,
+      depth: 14,
+      nodes: 12000,
+      nps: 60000,
+      bestMoveUci: 'e7e5',
+      bestMoveSan: 'e5',
+      scoreCp: -90, // cpBefore=35 => 125 cp loss > 25
+      mateIn: null,
+      lines: [
+        {
+          multipv: 1,
+          depth: 14,
+          nodes: 12000,
+          nps: 60000,
+          scoreCp: -90,
+          mateIn: null,
+          pvUci: ['e7e5'],
+          pvSan: ['e5'],
+        },
+      ],
+      engineName: 'Stockfish 19 WASM',
+      timestamp: 0,
+    }),
+  });
+  assert.equal(altBad.solved, false);
+  assert.equal(altBad.cpLoss, 125);
+  assert.deepEqual(altBad.refutationPvUci, ['e7e5']);
+});
+
+test('computeTopRecurringWeaknesses returns top 3 weaknesses with legal playable drills', () => {
+  const m1 = makeAnalyzedMove({
+    ply: 5,
+    classification: 'Blunder',
+    uci: 'g2g4',
+    san: 'g4',
+    bestMoveUci: 'd2d4',
+    bestMoveSan: 'd4',
+    tacticalMotifs: [{ type: 'Hanging Piece', description: 'Drops material', squares: ['g4'], severity: 'critical' }],
+  });
+  const m2 = makeAnalyzedMove({
+    ply: 7,
+    classification: 'Mistake',
+    uci: 'a2a3',
+    san: 'a3',
+    bestMoveUci: 'd2d4',
+    bestMoveSan: 'd4',
+    tacticalMotifs: [{ type: 'Hanging Piece', description: 'Drops material', squares: ['a3'], severity: 'warning' }],
+  });
+
+  const game: GameRecord = {
+    id: 'w_test',
+    source: 'pgn',
+    pgn: '1. d4 d5 1-0',
+    playerPerspective: 'w',
+    headers: {
+      event: 'Test',
+      site: 'Local',
+      date: '2026-03-01',
+      white: 'W',
+      black: 'B',
+      result: '1-0',
+    },
+    moves: [m1, m2],
+    importedAt: 1,
+    analysis: {
+      depth: 14,
+      multiPV: 2,
+      engineName: 'Stockfish 19 WASM',
+      whiteAccuracy: 70,
+      blackAccuracy: 80,
+      whiteAcpl: 90,
+      blackAcpl: 60,
+      opening: { eco: 'A00', name: 'Test', bookPly: 0, departurePly: 1, firstInaccuracyPly: null, alternatives: [] },
+      moves: [m1, m2],
+      counts: {
+        white: {
+          Brilliant: 0, Great: 0, Best: 0, Excellent: 0, Good: 0, Book: 0, Inaccuracy: 0, Mistake: 1, Blunder: 1, 'Missed Win': 0,
+        },
+        black: {
+          Brilliant: 0, Great: 0, Best: 0, Excellent: 0, Good: 0, Book: 0, Inaccuracy: 0, Mistake: 0, Blunder: 0, 'Missed Win': 0,
+        },
+      },
+    },
+  };
+
+  const weaknesses = computeTopRecurringWeaknesses(game, [game]);
+  assert.equal(weaknesses.length, 3);
+  assert.equal(weaknesses[0].id, 'Hanging Piece');
+  assert.equal(weaknesses[0].count, 2);
+  for (const w of weaknesses) {
+    assert.ok(w.drillMoves.length >= 1);
+    for (const dm of w.drillMoves) {
+      const c = new Chess(dm.fenBefore);
+      const played = c.move({
+        from: dm.bestMoveUci.slice(0, 2) as Square,
+        to: dm.bestMoveUci.slice(2, 4) as Square,
+      });
+      assert.ok(played, `Drill move ${dm.bestMoveUci} must be legal in ${dm.fenBefore}`);
+    }
+  }
+});
+
+test('coachGrounding strictly blocks invented moves in variations and prose', () => {
+  const c = new Chess();
+  const fenBefore = c.fen();
+  c.move('h4');
+  const fenAfter = c.fen();
+
+  const grounded = buildGroundedMoveSet({
+    playedSan: 'h4',
+    bestMoveSan: 'd4',
+    topLines: [
+      { pvSan: ['d4', 'd5', 'c4'], scoreCp: 35, mateIn: null },
+      { pvSan: ['e4', 'e5'], scoreCp: 20, mateIn: null },
+      { pvSan: ['Nf3', 'd5'], scoreCp: 15, mateIn: null },
+    ],
+    refutationPv: ['e5', 'g3', 'Qxh4'],
+  });
+
+  // Variation matching Stockfish top line is accepted
+  const validTop = validateVariationAgainstStockfish({
+    fen: fenBefore,
+    fenAfter,
+    rawMovesSan: ['d4', 'd5'],
+    grounded,
+  });
+  assert.deepEqual(validTop.movesSan, ['d4', 'd5']);
+
+  // Invented variation legal on board (Nc3) but NOT in Stockfish top 3 lines is rejected
+  const inventedVar = validateVariationAgainstStockfish({
+    fen: fenBefore,
+    fenAfter,
+    rawMovesSan: ['Nc3', 'e5'],
+    grounded,
+  });
+  assert.equal(inventedVar.movesUci.length, 0);
+
+  // Prose containing an invented move Qa4 or Nb5 gets scrubbed while keeping Stockfish moves d4 and Qxh4
+  const scrubbed = filterInventedMovesFromProse(
+    'Instead of Qa4 or 2. Nb5, play d4 because Qxh4 wins.',
+    grounded
+  );
+  assert.ok(!scrubbed.includes('Qa4'));
+  assert.ok(!scrubbed.includes('Nb5'));
+  assert.ok(scrubbed.includes('d4'));
+  assert.ok(scrubbed.includes('Qxh4'));
 });
 
 test('extractKeyTurningPoints selects highest impact moments ordered by ply', () => {

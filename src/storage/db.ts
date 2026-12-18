@@ -1,4 +1,5 @@
 import { DEFAULT_THRESHOLDS } from '../chess/classification';
+import { DEFAULT_GLICKO2_RATING, type Glicko2Rating } from '../chess/glicko2';
 import type { AnalysisSettings, ChessPuzzle, EngineEvaluation, GameRecord, TrainingPlan } from '../chess/types';
 
 const DB_NAME = 'checkmate_ai_db';
@@ -102,8 +103,32 @@ async function withStore<T>(
     const tx = db.transaction(storeName, mode);
     const store = tx.objectStore(storeName);
     const req = fn(store);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error(`IndexedDB error in ${storeName}`));
+    let result!: T;
+    let settled = false;
+
+    req.onsuccess = () => {
+      result = req.result;
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(req.error || new Error(`IndexedDB error in ${storeName}`));
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    tx.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(tx.error || req.error || new Error(`IndexedDB transaction error in ${storeName}`));
+    };
+    tx.onabort = () => {
+      if (settled) return;
+      settled = true;
+      reject(tx.error || new Error(`IndexedDB transaction aborted in ${storeName}`));
+    };
   });
 }
 
@@ -329,14 +354,100 @@ export async function clearImportCheckpoint(source: 'chesscom' | 'lichess'): Pro
   await withStore('meta', 'readwrite', (s) => s.delete(`importCheckpoint_${source}`));
 }
 
+export interface TrainerRatingPoint {
+  index: number;
+  timestamp: number;
+  rating: number;
+  rd: number;
+  delta: number;
+  puzzleId: string;
+  puzzleRating: number;
+  solved: boolean;
+  mode: 'rated' | 'streak' | 'rush';
+}
+
+export interface TrainerThemeStat {
+  attempts: number;
+  solved: number;
+  totalTimeMs: number;
+}
+
+export interface PuzzleTrainerProfile {
+  glicko: Glicko2Rating;
+  ratingHistory: TrainerRatingPoint[];
+  themeStats: Record<string, TrainerThemeStat>;
+  totalAttempts: number;
+  totalSolved: number;
+  bestStreak: number;
+  bestRushScore: number;
+  solvedPuzzleIds: string[];
+}
+
+export const DEFAULT_TRAINER_PROFILE: PuzzleTrainerProfile = {
+  glicko: { ...DEFAULT_GLICKO2_RATING },
+  ratingHistory: [],
+  themeStats: {},
+  totalAttempts: 0,
+  totalSolved: 0,
+  bestStreak: 0,
+  bestRushScore: 0,
+  solvedPuzzleIds: [],
+};
+
+export async function getPuzzleTrainerProfile(): Promise<PuzzleTrainerProfile> {
+  try {
+    const row = await withStore<{ key: string; value: PuzzleTrainerProfile } | undefined>(
+      'meta',
+      'readonly',
+      (s) => s.get('puzzleTrainerProfile')
+    );
+    if (!row?.value) {
+      return {
+        ...DEFAULT_TRAINER_PROFILE,
+        glicko: { ...DEFAULT_GLICKO2_RATING },
+        ratingHistory: [],
+        themeStats: {},
+        solvedPuzzleIds: [],
+      };
+    }
+    return {
+      ...DEFAULT_TRAINER_PROFILE,
+      ...row.value,
+      glicko: { ...DEFAULT_GLICKO2_RATING, ...row.value.glicko },
+      ratingHistory: Array.isArray(row.value.ratingHistory) ? row.value.ratingHistory : [],
+      themeStats: row.value.themeStats || {},
+      solvedPuzzleIds: Array.isArray(row.value.solvedPuzzleIds) ? row.value.solvedPuzzleIds : [],
+    };
+  } catch {
+    return {
+      ...DEFAULT_TRAINER_PROFILE,
+      glicko: { ...DEFAULT_GLICKO2_RATING },
+      ratingHistory: [],
+      themeStats: {},
+      solvedPuzzleIds: [],
+    };
+  }
+}
+
+export async function savePuzzleTrainerProfile(profile: PuzzleTrainerProfile): Promise<void> {
+  await withStore('meta', 'readwrite', (s) =>
+    s.put({ key: 'puzzleTrainerProfile', value: profile })
+  );
+}
+
 export async function exportAllLocalData(): Promise<string> {
-  const [games, puzzles, settings, trainingPlan] = await Promise.all([
+  const [games, puzzles, settings, trainingPlan, trainerProfile] = await Promise.all([
     getAllGames(),
     getAllPuzzles(),
     getSettings(),
     getTrainingPlan(),
+    getPuzzleTrainerProfile(),
   ]);
-  return JSON.stringify({ version: 1, exportedAt: Date.now(), games, puzzles, settings, trainingPlan }, null, 2);
+  return JSON.stringify(
+    { version: 1, exportedAt: Date.now(), games, puzzles, settings, trainingPlan, trainerProfile },
+    null,
+    2
+  );
 }
 
 export async function clearAllLocalData(): Promise<void> {

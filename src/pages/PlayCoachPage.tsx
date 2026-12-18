@@ -20,8 +20,11 @@ import {
 import {
   buildGameRecordFromCoachSession,
   COACH_PERSONAS,
+  createOpeningBaselineEval,
+  derivePostMoveEval,
   evaluateLiveMoveNudge,
   getCoachPersona,
+  getCoachStrengthOptions,
   selectCoachMove,
   type LiveCoachFeedback,
   type PlayedCoachMove,
@@ -41,6 +44,7 @@ import type {
 import { Chessboard, type BoardArrow } from '../components/Chessboard';
 import { ClassificationMarker } from '../components/ClassificationBadge';
 import { CoachAvatarSvg, type CoachMood } from '../components/CoachAvatarSvg';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { EvalBar } from '../components/EvalBar';
 import { analyzeFullGame, type GameAnalysisProgress } from '../engine/gameAnalyzer';
 import { stockfishService } from '../engine/stockfishService';
@@ -116,6 +120,7 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
 
   const matchAbortRef = useRef<AbortController | null>(null);
   const sessionIdRef = useRef<number>(0);
+  const evalByFenRef = useRef<Map<string, EngineEvaluation>>(new Map());
 
   const coach = useMemo(() => getCoachPersona(selectedCoachId), [selectedCoachId]);
   const coachVoice = useCoachVoice();
@@ -136,10 +141,18 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
     return matchAbortRef.current;
   };
 
+  const recordLiveEval = (ev: EngineEvaluation, saveForReuse = true) => {
+    if (saveForReuse) {
+      evalByFenRef.current.set(ev.fen, ev);
+    }
+    setLiveEval(ev);
+  };
+
   const resetToSetup = () => {
     cancelInFlight();
     coachVoice.stop();
     sessionIdRef.current++;
+    evalByFenRef.current.clear();
     setMatchStarted(false);
     setMoves([]);
     setCurrentFen(new Chess().fen());
@@ -177,14 +190,21 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
               fen,
               depth: activeCoach.searchDepth,
               multiPV: activeCoach.multiPV,
+              strength: getCoachStrengthOptions(activeCoach),
               signal: controller.signal,
               useCache: false,
             });
 
       if (controller.signal.aborted || sessionIdRef.current !== sessionNum) return;
-      setLiveEval(evaluation);
+      recordLiveEval(evaluation);
 
-      const chosen = selectCoachMove(fen, evaluation.lines, activeCoach);
+      const chosen = selectCoachMove(
+        fen,
+        evaluation.lines,
+        activeCoach,
+        Math.random,
+        evaluation.bestMoveUci
+      );
       if (!chosen) {
         setIsCoachThinking(false);
         return;
@@ -225,18 +245,15 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
         settings.soundEnabled
       );
 
-      // Update live eval after coach's move so EvalBar reflects current position
-      const postEval = await stockfishService.analyzePosition({
-        fen: sim.fen(),
-        depth: Math.min(10, Math.max(8, activeCoach.searchDepth)),
-        multiPV: 2,
-        signal: controller.signal,
-        useCache: false,
+      // Derive post-move eval directly from the already-computed MultiPV line (no redundant 2nd search)
+      const { evalForUi, cacheableForNextTurn } = derivePostMoveEval({
+        fenAfter: sim.fen(),
+        playedUci: moveRecord.uci,
+        sourceEval: evaluation,
+        sim,
+        moverColor: res.color,
       });
-
-      if (!controller.signal.aborted && sessionIdRef.current === sessionNum) {
-        setLiveEval(postEval);
-      }
+      recordLiveEval(evalForUi, cacheableForNextTurn);
 
       if (sim.isGameOver()) {
         const resTag: '1-0' | '0-1' | '1/2-1/2' = sim.isCheckmate()
@@ -341,13 +358,17 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
     const assignedColor: PieceColor =
       preferredSide === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : preferredSide;
     const startFen = new Chess().fen();
+    const baselineEval = createOpeningBaselineEval(startFen);
+
+    evalByFenRef.current.clear();
+    evalByFenRef.current.set(startFen, baselineEval);
 
     setMatchStarted(true);
     setPlayerColor(assignedColor);
     setMoves([]);
     setCurrentFen(startFen);
     setMatchResult(null);
-    setLiveEval(null);
+    setLiveEval(assignedColor === 'w' ? baselineEval : null);
     setLiveNudge(null);
     setHintLevel(0);
     setHintEval(null);
@@ -420,27 +441,33 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
       try {
         let precomputedPostEval: EngineEvaluation | undefined;
         if (coachMode === 'guided') {
-          const preEval =
-            liveEval && liveEval.fen === fenBefore
-              ? liveEval
-              : await stockfishService.analyzePosition({
-                  fen: fenBefore,
-                  depth: Math.max(8, coach.searchDepth),
-                  multiPV: Math.max(2, coach.multiPV),
-                  signal: controller.signal,
-                  useCache: true,
-                });
+          const cachedPreEval =
+            evalByFenRef.current.get(fenBefore) ||
+            (liveEval && liveEval.fen === fenBefore ? liveEval : undefined);
 
+          const preEval =
+            cachedPreEval ||
+            (await stockfishService.analyzePosition({
+              fen: fenBefore,
+              depth: Math.max(7, coach.searchDepth),
+              multiPV: Math.max(2, coach.multiPV),
+              signal: controller.signal,
+              useCache: true,
+            }));
+          evalByFenRef.current.set(fenBefore, preEval);
+
+          // Single Stockfish search on sim.fen() serves both Guided move grading and Coach move selection
           const postEval = await stockfishService.analyzePosition({
             fen: sim.fen(),
-            depth: Math.max(8, coach.searchDepth),
+            depth: Math.max(7, coach.searchDepth),
             multiPV: Math.max(2, coach.multiPV),
+            strength: getCoachStrengthOptions(coach),
             signal: controller.signal,
             useCache: false,
           });
 
           if (controller.signal.aborted || sessionIdRef.current !== sessionNum) return;
-          setLiveEval(postEval);
+          recordLiveEval(postEval);
           precomputedPostEval = postEval;
 
           const nudge = evaluateLiveMoveNudge({
@@ -504,7 +531,7 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
 
   const handleTakeBack = () => {
     if (coachMode !== 'guided' || moves.length === 0 || matchResult) return;
-    cancelInFlight();
+    const controller = cancelInFlight();
     setIsCoachThinking(false);
 
     // Rewind to before the player's last move
@@ -518,11 +545,34 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
 
     const targetFen =
       targetMoves.length > 0 ? targetMoves[targetMoves.length - 1].fenAfter : new Chess().fen();
+    const restoredEval = evalByFenRef.current.get(targetFen) ?? null;
+
     setMoves(targetMoves);
     setCurrentFen(targetFen);
+    setLiveEval(restoredEval);
     setLiveNudge(null);
     setHintLevel(0);
     setHintEval(null);
+
+    if (!restoredEval) {
+      const sessionNum = sessionIdRef.current;
+      void stockfishService
+        .analyzePosition({
+          fen: targetFen,
+          depth: Math.max(7, coach.searchDepth),
+          multiPV: Math.max(2, coach.multiPV),
+          signal: controller.signal,
+          useCache: true,
+        })
+        .then((ev) => {
+          if (!controller.signal.aborted && sessionIdRef.current === sessionNum) {
+            recordLiveEval(ev);
+          }
+        })
+        .catch(() => {
+          // Ignore cancellations
+        });
+    }
   };
 
   const handleAskHint = async () => {
@@ -551,11 +601,11 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
         depth: 12,
         multiPV: 2,
         signal: controller.signal,
-        useCache: false,
+        useCache: true,
       });
       if (!controller.signal.aborted) {
         setHintEval(ev);
-        setLiveEval(ev);
+        recordLiveEval(ev);
         setHintLevel(1);
         if (autoSpeakRef.current && ev.bestMoveUci) {
           void coachVoice.speak({
@@ -853,7 +903,7 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
       {/* Main Split Workspace */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* LEFT COLUMN: Eval Bar + Board + Match Controls */}
-        <div className="flex flex-col gap-3 lg:col-span-6">
+        <div className="mx-auto flex w-full max-w-[520px] min-w-0 flex-col gap-3 lg:col-span-6 lg:max-w-none">
           {/* Coach Top Strip */}
           <div className="flex items-center justify-between rounded-lg border border-[#272f36] bg-[#15191d] px-3 py-2 text-xs">
             <div className="flex items-center gap-2 font-medium text-white">
@@ -880,15 +930,15 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
             </span>
           </div>
 
-          <div className="flex items-stretch gap-2.5">
+          <div className="flex items-stretch gap-2 sm:gap-2.5">
             <EvalBar
               scoreCpWhite={activeEvalScore.cp}
               mateInWhite={activeEvalScore.mate}
               orientation={playerColor}
-              heightClass="min-h-[260px]"
+              heightClass="min-h-[220px] sm:min-h-[260px]"
               isLive={isCoachThinking || isTeaching}
             />
-            <div className="flex-1">
+            <div className="min-w-0 flex-1">
               <Chessboard
                 fen={boardFen}
                 orientation={playerColor}
@@ -980,7 +1030,7 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
                 type="button"
                 onClick={handleResign}
                 disabled={moves.length === 0}
-                className="inline-flex items-center gap-1.5 rounded-md border border-red-500/40 bg-red-950/25 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-950/45 disabled:opacity-40"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-red-500/40 bg-red-950/25 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-950/45 disabled:opacity-40"
               >
                 <Flag className="h-3.5 w-3.5" />
                 Resign &amp; Review
@@ -989,20 +1039,47 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
               <button
                 type="button"
                 onClick={handleStartMatch}
-                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
                 <Play className="h-3.5 w-3.5" />
                 Rematch
               </button>
             )}
           </div>
+
+          {/* Mobile-only compact horizontal move ribbon */}
+          {moves.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto rounded-xl border border-[#272f36] bg-[#121619] px-2.5 py-2 font-mono text-xs lg:hidden">
+              {moves.map((m, idx) => (
+                <span
+                  key={`${m.ply}_${idx}`}
+                  className={`shrink-0 rounded px-2 py-1 whitespace-nowrap ${
+                    idx === moves.length - 1
+                      ? 'bg-[#81b64c]/25 font-bold text-white ring-1 ring-[#81b64c]/60'
+                      : 'text-slate-300'
+                  }`}
+                >
+                  {m.color === 'w' && (
+                    <span className="mr-1 text-[11px] text-slate-500">{m.moveNumber}.</span>
+                  )}
+                  {m.san}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* RIGHT COLUMN: Live Coach Feedback + Post-Game Teaching Breakdown */}
-        <div className="flex flex-col gap-4 lg:col-span-6">
+        <div className="flex min-w-0 flex-col gap-4 lg:col-span-6">
           {/* Live Coach Speech Card */}
           {!matchResult && (
-            <div className="rounded-xl border border-[#272f36] bg-[#15191d] p-4">
+            <ErrorBoundary
+              compact
+              title="Live Coach Engine Unavailable"
+              description="Live Stockfish narration hit an error. You can continue playing on the board."
+              resetKey={`${boardFen}_${coach.id}`}
+            >
+              <div className="rounded-xl border border-[#272f36] bg-[#15191d] p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-white">
                   <span>{coach.name}</span>
@@ -1238,7 +1315,8 @@ export const PlayCoachPage: React.FC<PlayCoachPageProps> = ({
                   </div>
                 );
               })()}
-            </div>
+              </div>
+            </ErrorBoundary>
           )}
 
           {/* Match Result + Coach Post-Game Teaching Card */}

@@ -12,6 +12,7 @@ interface ReviewMoveListProps {
   isInVariation: boolean;
   retriedPlys?: Set<number>;
   maxHeightClass?: string;
+  variant?: 'panel' | 'strip';
   onSelectPly: (ply: number) => void;
 }
 
@@ -32,6 +33,7 @@ export const ReviewMoveList: React.FC<ReviewMoveListProps> = ({
   isInVariation,
   retriedPlys,
   maxHeightClass = 'max-h-60',
+  variant = 'panel',
   onSelectPly,
 }) => {
   const [filter, setFilter] = useState<'all' | 'key'>('all');
@@ -44,9 +46,71 @@ export const ReviewMoveList: React.FC<ReviewMoveListProps> = ({
 
   useEffect(() => {
     if (activeRef.current) {
-      activeRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      activeRef.current.scrollIntoView({
+        block: 'nearest',
+        inline: variant === 'strip' ? 'center' : 'nearest',
+        behavior: 'smooth',
+      });
     }
-  }, [currentPly, filter]);
+  }, [currentPly, filter, variant]);
+
+  if (variant === 'strip') {
+    if (moves.length === 0) return null;
+    return (
+      <div
+        data-testid="review-move-strip"
+        className="flex items-center gap-1 overflow-x-auto rounded-xl border border-[#272f36] bg-[#121619] px-2 py-1.5"
+      >
+        <button
+          type="button"
+          onClick={() => onSelectPly(0)}
+          className={`min-h-[36px] shrink-0 rounded-md px-2.5 font-mono text-xs font-medium whitespace-nowrap transition-colors ${
+            currentPly === 0 && !isInVariation
+              ? 'bg-[#81b64c]/25 font-bold text-white ring-1 ring-[#81b64c]/60'
+              : 'text-slate-400 hover:bg-[#1c232a] hover:text-white'
+          }`}
+        >
+          Start
+        </button>
+        {moves.map((move, idx) => {
+          const isActive = currentPly === move.ply && !isInVariation;
+          const analyzed = analyzedMoves?.[idx];
+          const cls = analyzed?.classification;
+          const showCircle = cls && PROMINENT_BADGE_TYPES.has(cls);
+
+          return (
+            <button
+              key={move.ply}
+              ref={isActive ? activeRef : undefined}
+              type="button"
+              onClick={() => onSelectPly(move.ply)}
+              className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-md px-2.5 font-mono text-xs whitespace-nowrap transition-colors ${
+                isActive
+                  ? 'bg-[#81b64c]/25 font-bold text-white ring-1 ring-[#81b64c]/60'
+                  : 'text-slate-200 hover:bg-[#1c232a]'
+              }`}
+            >
+              {move.color === 'w' && (
+                <span className="text-[11px] text-slate-500">{move.moveNumber}.</span>
+              )}
+              {showCircle && cls && (
+                <ClassificationCircleIcon classification={cls} size="sm" />
+              )}
+              <span
+                style={
+                  cls && showCircle && !isActive
+                    ? { color: CLASSIFICATION_META[cls].color }
+                    : undefined
+                }
+              >
+                {move.san}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
 
   const pairCount = Math.ceil(moves.length / 2);
 
@@ -143,7 +207,7 @@ export const ReviewMoveList: React.FC<ReviewMoveListProps> = ({
               return (
                 <div
                   key={pairIdx}
-                  className="grid grid-cols-[34px_1fr_1fr] items-center gap-1 rounded px-1 py-0.5 text-xs odd:bg-[#12171b]"
+                  className="grid grid-cols-[28px_1fr_1fr] sm:grid-cols-[34px_1fr_1fr] items-center gap-1 rounded px-1 py-0.5 text-xs odd:bg-[#12171b]"
                 >
                   <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                     {pairIdx + 1}.
@@ -165,7 +229,7 @@ export const ReviewMoveList: React.FC<ReviewMoveListProps> = ({
                         ref={isActive ? activeRef : undefined}
                         type="button"
                         onClick={() => onSelectPly(move.ply)}
-                        className={`flex items-center justify-between gap-1.5 rounded px-2 py-1 font-mono transition-colors ${
+                        className={`flex min-h-[36px] sm:min-h-0 items-center justify-between gap-1.5 rounded px-2 py-1.5 sm:py-1 font-mono transition-colors ${
                           isActive
                             ? 'bg-[#81b64c]/25 font-bold text-white ring-1 ring-[#81b64c]/60'
                             : 'text-slate-200 hover:bg-[#1c232a]'

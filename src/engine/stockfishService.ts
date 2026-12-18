@@ -21,11 +21,18 @@ export interface EngineCapabilities {
   selectedFlavor: string;
 }
 
+export interface EngineStrengthOptions {
+  skillLevel?: number;
+  uciElo?: number;
+  limitStrength?: boolean;
+}
+
 export interface AnalyzePositionOptions {
   fen: string;
   depth: number;
   multiPV: number;
   movetimeMs?: number;
+  strength?: EngineStrengthOptions;
   skipTerminalCheck?: boolean;
   signal?: AbortSignal;
   useCache?: boolean;
@@ -143,9 +150,17 @@ interface WorkerSlot {
   currentMultiPV: number;
   appliedThreads: number;
   appliedHashMb: number;
+  appliedSkillLevel: number;
+  appliedLimitStrength: boolean;
+  appliedUciElo: number;
+  uciEloMin: number;
+  uciEloMax: number;
   supportsThreads: boolean;
   supportsHash: boolean;
   supportsWdl: boolean;
+  supportsSkillLevel: boolean;
+  supportsLimitStrength: boolean;
+  supportsUciElo: boolean;
   staleReadyOkCount: number;
   activeSearchRunning: boolean;
   crashCount: number;
@@ -162,9 +177,17 @@ function createEmptySlot(id: number): WorkerSlot {
     currentMultiPV: 1,
     appliedThreads: 1,
     appliedHashMb: 32,
+    appliedSkillLevel: 20,
+    appliedLimitStrength: false,
+    appliedUciElo: 3190,
+    uciEloMin: 1320,
+    uciEloMax: 3190,
     supportsThreads: false,
     supportsHash: false,
     supportsWdl: true,
+    supportsSkillLevel: false,
+    supportsLimitStrength: false,
+    supportsUciElo: false,
     staleReadyOkCount: 0,
     activeSearchRunning: false,
     crashCount: 0,
@@ -309,6 +332,9 @@ class StockfishEngineService {
       slot.supportsThreads = false;
       slot.supportsHash = false;
       slot.supportsWdl = false;
+      slot.supportsSkillLevel = false;
+      slot.supportsLimitStrength = false;
+      slot.supportsUciElo = false;
 
       const bootTimer = setTimeout(() => {
         if (!settled) {
@@ -335,6 +361,16 @@ class StockfishEngineService {
             slot.supportsHash = true;
           } else if (line.startsWith('option name UCI_ShowWDL ')) {
             slot.supportsWdl = true;
+          } else if (line.startsWith('option name Skill Level ')) {
+            slot.supportsSkillLevel = true;
+          } else if (line.startsWith('option name UCI_LimitStrength ')) {
+            slot.supportsLimitStrength = true;
+          } else if (line.startsWith('option name UCI_Elo ')) {
+            slot.supportsUciElo = true;
+            const minMatch = line.match(/\bmin\s+(\d+)/);
+            const maxMatch = line.match(/\bmax\s+(\d+)/);
+            if (minMatch) slot.uciEloMin = Number(minMatch[1]);
+            if (maxMatch) slot.uciEloMax = Number(maxMatch[1]);
           }
 
           if (line === 'uciok') {
@@ -451,9 +487,19 @@ class StockfishEngineService {
     this.memoryCache.set(key, value);
   }
 
-  public static buildCacheKey(fen: string, depth: number, multiPV: number, movetimeMs?: number): string {
+  public static buildCacheKey(
+    fen: string,
+    depth: number,
+    multiPV: number,
+    movetimeMs?: number,
+    strength?: EngineStrengthOptions
+  ): string {
     const clampedPv = Math.max(1, Math.min(5, multiPV));
-    return movetimeMs ? `${fen}|d${depth}|t${movetimeMs}|pv${clampedPv}` : `${fen}|d${depth}|pv${clampedPv}`;
+    const base = movetimeMs ? `${fen}|d${depth}|t${movetimeMs}|pv${clampedPv}` : `${fen}|d${depth}|pv${clampedPv}`;
+    if (!strength) return base;
+    const sl = typeof strength.skillLevel === 'number' ? strength.skillLevel : 20;
+    const elo = strength.limitStrength && typeof strength.uciElo === 'number' ? `e${strength.uciElo}` : '';
+    return sl < 20 || elo ? `${base}|sl${sl}${elo}` : base;
   }
 
   public async analyzePosition(options: AnalyzePositionOptions): Promise<EngineEvaluation> {
@@ -462,6 +508,7 @@ class StockfishEngineService {
       depth,
       multiPV,
       movetimeMs,
+      strength,
       skipTerminalCheck = false,
       signal,
       useCache = true,
@@ -469,7 +516,7 @@ class StockfishEngineService {
       onProgress,
     } = options;
     const clampedPv = Math.max(1, Math.min(5, multiPV));
-    const cacheKey = StockfishEngineService.buildCacheKey(fen, depth, clampedPv, movetimeMs);
+    const cacheKey = StockfishEngineService.buildCacheKey(fen, depth, clampedPv, movetimeMs, strength);
 
     if (useCache) {
       const memHit = this.memoryCache.get(cacheKey);
@@ -498,6 +545,7 @@ class StockfishEngineService {
         depth,
         multiPV: clampedPv,
         movetimeMs,
+        strength,
         skipTerminalCheck,
         signal,
         timeoutMs,
@@ -716,6 +764,7 @@ class StockfishEngineService {
       depth: number;
       multiPV: number;
       movetimeMs?: number;
+      strength?: EngineStrengthOptions;
       skipTerminalCheck?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
@@ -735,6 +784,7 @@ class StockfishEngineService {
       depth,
       multiPV,
       movetimeMs,
+      strength,
       skipTerminalCheck = false,
       signal,
       timeoutMs,
@@ -839,6 +889,37 @@ class StockfishEngineService {
         if (slot.currentMultiPV !== multiPV) {
           slot.currentMultiPV = multiPV;
           worker.postMessage(`setoption name MultiPV value ${multiPV}`);
+        }
+
+        const desiredSkill =
+          typeof strength?.skillLevel === 'number'
+            ? Math.max(0, Math.min(20, Math.round(strength.skillLevel)))
+            : 20;
+        const requestedElo = strength?.uciElo;
+        const canUseUciElo =
+          Boolean(strength?.limitStrength) &&
+          typeof requestedElo === 'number' &&
+          requestedElo >= slot.uciEloMin &&
+          slot.supportsLimitStrength &&
+          slot.supportsUciElo;
+
+        if (slot.supportsLimitStrength && slot.appliedLimitStrength !== canUseUciElo) {
+          slot.appliedLimitStrength = canUseUciElo;
+          worker.postMessage(`setoption name UCI_LimitStrength value ${canUseUciElo}`);
+        }
+        if (canUseUciElo) {
+          const clampedElo = Math.max(
+            slot.uciEloMin,
+            Math.min(slot.uciEloMax, Math.round(requestedElo!))
+          );
+          if (slot.appliedUciElo !== clampedElo) {
+            slot.appliedUciElo = clampedElo;
+            worker.postMessage(`setoption name UCI_Elo value ${clampedElo}`);
+          }
+        }
+        if (slot.supportsSkillLevel && slot.appliedSkillLevel !== desiredSkill) {
+          slot.appliedSkillLevel = desiredSkill;
+          worker.postMessage(`setoption name Skill Level value ${desiredSkill}`);
         }
 
         worker.postMessage(`position fen ${fen}`);

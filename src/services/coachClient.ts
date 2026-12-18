@@ -14,15 +14,25 @@ import type {
   TrainingPlan,
 } from '../chess/types';
 
+async function extractErrorReason(res: Response, fallbackMsg: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { error?: unknown };
+    if (typeof body?.error === 'string' && body.error.trim()) {
+      return body.error.trim();
+    }
+  } catch {
+    // Non-JSON response body
+  }
+  return `${fallbackMsg} (HTTP ${res.status})`;
+}
+
 export async function requestCoachExplanation(params: {
   move: AnalyzedMove;
   level: CoachLevel;
   question?: string;
-  openingName?: string;
-  recurringMistakes?: string[];
   preferEngineOnly?: boolean;
 }): Promise<CoachExplanationResponse> {
-  const { move, level, question, openingName, recurringMistakes, preferEngineOnly } = params;
+  const { move, level, question, preferEngineOnly } = params;
   const fallback = buildEngineFallbackExplanation(move, level, question);
 
   if (preferEngineOnly) {
@@ -42,31 +52,27 @@ export async function requestCoachExplanation(params: {
         cpBefore: move.cpBefore,
         cpAfter: move.cpAfter,
         cpLoss: move.cpLoss,
-        wdlBefore: move.wdlBefore,
-        wdlAfter: move.wdlAfter,
-        phase: move.phase,
-        materialDiff: move.materialBefore.diff,
         topLines: move.evalBefore.lines.slice(0, 3).map((l) => ({
-          pvSan: l.pvSan,
+          pvSan: l.pvSan.slice(0, 8),
           scoreCp: l.scoreCp,
           mateIn: l.mateIn,
         })),
-        opponentReplyLine: move.evalAfter.lines[0]?.pvSan.slice(0, 5) || [],
-        tacticalMotifs: move.tacticalMotifs.map((m) => ({
+        refutationPv: move.evalAfter.lines[0]?.pvSan.slice(0, 8) || [],
+        detectedTactics: move.tacticalMotifs.map((m) => ({
           type: m.type,
           description: m.description,
         })),
-        recurringMistakes,
         level,
         question,
-        openingName,
       }),
     });
 
     if (!res.ok) {
+      const warning = await extractErrorReason(res, 'Gemini coaching request failed');
       return {
         ...fallback,
         source: 'engine-fallback',
+        warning,
       };
     }
 
@@ -84,10 +90,13 @@ export async function requestCoachExplanation(params: {
           : fallback.validatedVariations,
       source: 'gemini',
     };
-  } catch {
+  } catch (err) {
+    const warning =
+      err instanceof Error && err.message ? err.message : 'Unable to reach AI Coach server.';
     return {
       ...fallback,
       source: 'engine-fallback',
+      warning,
     };
   }
 }
@@ -108,16 +117,21 @@ export async function requestTrainingPlan(
     });
 
     if (!res.ok) {
+      const warning = await extractErrorReason(res, 'Gemini training plan request failed');
       return {
         plan: buildEngineFallbackTrainingPlan(stats),
+        warning,
       };
     }
 
     const plan = (await res.json()) as TrainingPlan;
     return { plan };
-  } catch {
+  } catch (err) {
+    const warning =
+      err instanceof Error && err.message ? err.message : 'Unable to reach AI Coach server.';
     return {
       plan: buildEngineFallbackTrainingPlan(stats),
+      warning,
     };
   }
 }
@@ -179,7 +193,11 @@ export async function requestGameLesson(params: {
     });
 
     if (!res.ok) {
-      return fallback;
+      const warning = await extractErrorReason(res, 'Gemini game lesson request failed');
+      return {
+        ...fallback,
+        warning,
+      };
     }
 
     const data = (await res.json()) as GameLessonResponse;
@@ -187,7 +205,12 @@ export async function requestGameLesson(params: {
       ...data,
       source: 'gemini',
     };
-  } catch {
-    return fallback;
+  } catch (err) {
+    const warning =
+      err instanceof Error && err.message ? err.message : 'Unable to reach AI Coach server.';
+    return {
+      ...fallback,
+      warning,
+    };
   }
 }

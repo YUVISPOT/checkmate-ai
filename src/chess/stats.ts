@@ -111,6 +111,26 @@ function getOutcomeForColor(
   return 'unknown';
 }
 
+function parseGameDateTimestamp(dateStr?: string): number | null {
+  if (!dateStr) return null;
+  const trimmed = dateStr.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/^(\d{4})[.\-/](\d{1,2}|\?\?)[.\-/](\d{1,2}|\?\?)/);
+  if (match) {
+    const year = Number(match[1]);
+    const month = match[2] === '??' ? 1 : Math.max(1, Math.min(12, Number(match[2])));
+    const day = match[3] === '??' ? 1 : Math.max(1, Math.min(31, Number(match[3])));
+    return Date.UTC(year, month - 1, day);
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function computeWinRatePct(wins: number, draws: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.round(((wins + draws * 0.5) / total) * 100);
+}
+
 function summarizeSlice(games: GameRecord[]): {
   avgAccuracy: number;
   avgAcpl: number;
@@ -124,7 +144,8 @@ function summarizeSlice(games: GameRecord[]): {
   let acplSum = 0;
   let blunders = 0;
   let finished = 0;
-  let scorePts = 0;
+  let sliceWins = 0;
+  let sliceDraws = 0;
 
   for (const g of games) {
     const analysis = g.analysis!;
@@ -135,8 +156,8 @@ function summarizeSlice(games: GameRecord[]): {
     const outcome = getOutcomeForColor(g.headers.result, side);
     if (outcome !== 'unknown') {
       finished++;
-      if (outcome === 'win') scorePts += 1;
-      else if (outcome === 'draw') scorePts += 0.5;
+      if (outcome === 'win') sliceWins++;
+      else if (outcome === 'draw') sliceDraws++;
     }
   }
 
@@ -144,7 +165,7 @@ function summarizeSlice(games: GameRecord[]): {
     avgAccuracy: Number((accSum / games.length).toFixed(1)),
     avgAcpl: Math.round(acplSum / games.length),
     blundersPer10: Number(((blunders / games.length) * 10).toFixed(1)),
-    winPct: finished > 0 ? Math.round((scorePts / finished) * 100) : 0,
+    winPct: computeWinRatePct(sliceWins, sliceDraws, finished),
   };
 }
 
@@ -199,7 +220,12 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
   // Strictly compute all statistics from Stockfish-analyzed games only
   const analyzed = games
     .filter((g) => Boolean(g.analysis))
-    .sort((a, b) => a.importedAt - b.importedAt);
+    .sort((a, b) => {
+      const dateA = parseGameDateTimestamp(a.headers.date) ?? a.importedAt;
+      const dateB = parseGameDateTimestamp(b.headers.date) ?? b.importedAt;
+      if (dateA !== dateB) return dateA - dateB;
+      return a.importedAt - b.importedAt;
+    });
 
   let wins = 0;
   let losses = 0;
@@ -213,18 +239,22 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
   let inaccuracies = 0;
 
   let whiteGames = 0;
+  let whiteFinished = 0;
   let whiteWins = 0;
+  let whiteDraws = 0;
   let whiteAccSum = 0;
 
   let blackGames = 0;
+  let blackFinished = 0;
   let blackWins = 0;
+  let blackDraws = 0;
   let blackAccSum = 0;
 
   const openingMap = new Map<
     string,
     { eco: string; name: string; games: number; wins: number; draws: number; losses: number; accSum: number }
   >();
-  const tcMap = new Map<string, { games: number; wins: number; draws: number; accSum: number }>();
+  const tcMap = new Map<string, { games: number; wins: number; draws: number; losses: number; accSum: number }>();
   const classificationTotals = { ...EMPTY_COUNTS };
   const motifCounts = new Map<string, number>();
   const positionalCounts = new Map<string, number>();
@@ -265,11 +295,19 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     if (side === 'w') {
       whiteGames++;
       whiteAccSum += acc;
-      if (outcome === 'win') whiteWins++;
+      if (outcome !== 'unknown') {
+        whiteFinished++;
+        if (outcome === 'win') whiteWins++;
+        else if (outcome === 'draw') whiteDraws++;
+      }
     } else {
       blackGames++;
       blackAccSum += acc;
-      if (outcome === 'win') blackWins++;
+      if (outcome !== 'unknown') {
+        blackFinished++;
+        if (outcome === 'win') blackWins++;
+        else if (outcome === 'draw') blackDraws++;
+      }
     }
 
     // Opening breakdown
@@ -292,11 +330,12 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
 
     // Time control breakdown
     const tc = g.headers.timeCategory || 'unknown';
-    const tcEntry = tcMap.get(tc) || { games: 0, wins: 0, draws: 0, accSum: 0 };
+    const tcEntry = tcMap.get(tc) || { games: 0, wins: 0, draws: 0, losses: 0, accSum: 0 };
     tcEntry.games++;
     tcEntry.accSum += acc;
     if (outcome === 'win') tcEntry.wins++;
     else if (outcome === 'draw') tcEntry.draws++;
+    else if (outcome === 'loss') tcEntry.losses++;
     tcMap.set(tc, tcEntry);
 
     // Weaknesses by phase & motif
@@ -366,7 +405,7 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
       wins: o.wins,
       draws: o.draws,
       losses: o.losses,
-      winRate: o.games > 0 ? Math.round(((o.wins + o.draws * 0.5) / o.games) * 100) : 0,
+      winRate: computeWinRatePct(o.wins, o.draws, o.wins + o.draws + o.losses),
       avgAccuracy: o.games > 0 ? Number((o.accSum / o.games).toFixed(1)) : 0,
     }))
     .sort((a, b) => b.games - a.games);
@@ -378,7 +417,7 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
   const timeControls: TimeControlStatRow[] = Array.from(tcMap.entries()).map(([category, tc]) => ({
     category: category.charAt(0).toUpperCase() + category.slice(1),
     games: tc.games,
-    winRate: tc.games > 0 ? Math.round(((tc.wins + tc.draws * 0.5) / tc.games) * 100) : 0,
+    winRate: computeWinRatePct(tc.wins, tc.draws, tc.wins + tc.draws + tc.losses),
     avgAccuracy: tc.games > 0 ? Number((tc.accSum / tc.games).toFixed(1)) : 0,
   }));
 
@@ -438,7 +477,7 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     wins,
     losses,
     draws,
-    winPct: finishedGames > 0 ? Math.round((wins / finishedGames) * 100) : 0,
+    winPct: computeWinRatePct(wins, draws, finishedGames),
     lossPct: finishedGames > 0 ? Math.round((losses / finishedGames) * 100) : 0,
     drawPct: finishedGames > 0 ? Math.round((draws / finishedGames) * 100) : 0,
     avgAccuracy: n > 0 ? Number((accSum / n).toFixed(1)) : 0,
@@ -451,12 +490,12 @@ export function computePlayerStatistics(games: GameRecord[]): PlayerStatistics {
     inaccuraciesPer10Games: n > 0 ? Number(((inaccuracies / n) * 10).toFixed(1)) : 0,
     whiteStats: {
       games: whiteGames,
-      winPct: whiteGames > 0 ? Math.round((whiteWins / whiteGames) * 100) : 0,
+      winPct: computeWinRatePct(whiteWins, whiteDraws, whiteFinished),
       avgAccuracy: whiteGames > 0 ? Number((whiteAccSum / whiteGames).toFixed(1)) : 0,
     },
     blackStats: {
       games: blackGames,
-      winPct: blackGames > 0 ? Math.round((blackWins / blackGames) * 100) : 0,
+      winPct: computeWinRatePct(blackWins, blackDraws, blackFinished),
       avgAccuracy: blackGames > 0 ? Number((blackAccSum / blackGames).toFixed(1)) : 0,
     },
     bestOpening,

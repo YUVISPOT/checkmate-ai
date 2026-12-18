@@ -5,6 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { Chess } from 'chess.js';
+import {
+  buildGroundedMoveSet,
+  filterInventedMovesFromProse,
+  normalizeSanToken,
+  validateVariationAgainstStockfish,
+} from './src/chess/coachGrounding';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -178,29 +184,6 @@ function validateMentionedMoves(fen: string, candidates: string[]): string[] {
   return valid;
 }
 
-function validateVariationLine(
-  startFen: string,
-  rawMoves: string[]
-): { movesSan: string[]; movesUci: string[] } {
-  const movesSan: string[] = [];
-  const movesUci: string[] = [];
-  try {
-    const chess = new Chess(startFen);
-    for (const raw of rawMoves.slice(0, 8)) {
-      if (typeof raw !== 'string') break;
-      const cleaned = raw.replace(/^\d+\.+\s*/, '').trim();
-      if (!cleaned) break;
-      const moveRes = chess.move(cleaned);
-      if (!moveRes) break;
-      movesSan.push(moveRes.san);
-      movesUci.push(`${moveRes.from}${moveRes.to}${moveRes.promotion || ''}`);
-    }
-  } catch {
-    return { movesSan: [], movesUci: [] };
-  }
-  return { movesSan, movesUci };
-}
-
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -317,17 +300,13 @@ async function startServer() {
       cpBefore?: number;
       cpAfter?: number;
       cpLoss?: number;
-      wdlBefore?: [number, number, number];
-      wdlAfter?: [number, number, number];
-      phase?: string;
-      materialDiff?: number;
       topLines?: Array<{ pvSan: string[]; scoreCp: number | null; mateIn: number | null }>;
+      refutationPv?: string[];
       opponentReplyLine?: string[];
+      detectedTactics?: Array<{ type: string; description: string }>;
       tacticalMotifs?: Array<{ type: string; description: string }>;
-      recurringMistakes?: string[];
       level?: string;
       question?: string;
-      openingName?: string;
     };
 
     if (!body?.fen || typeof body.fen !== 'string' || body.fen.length > 140) {
@@ -345,57 +324,63 @@ async function startServer() {
 
     const level =
       body.level === 'beginner' || body.level === 'advanced' ? body.level : 'intermediate';
-    const legalMovesList = chess.moves().slice(0, 35).join(', ');
     const safeQuestion =
       typeof body.question === 'string' ? body.question.trim().slice(0, 400) : '';
-    const linesText = (Array.isArray(body.topLines) ? body.topLines : [])
-      .slice(0, 3)
+    const topLines = (Array.isArray(body.topLines) ? body.topLines : []).slice(0, 3);
+    const refutationPv = (
+      Array.isArray(body.refutationPv)
+        ? body.refutationPv
+        : Array.isArray(body.opponentReplyLine)
+          ? body.opponentReplyLine
+          : []
+    )
+      .slice(0, 8)
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+    const tactics = (
+      Array.isArray(body.detectedTactics)
+        ? body.detectedTactics
+        : Array.isArray(body.tacticalMotifs)
+          ? body.tacticalMotifs
+          : []
+    ).slice(0, 6);
+
+    const grounded = buildGroundedMoveSet({
+      playedSan: body.playedSan,
+      bestMoveSan: body.bestMoveSan,
+      topLines,
+      refutationPv,
+    });
+
+    const linesText = topLines
       .map(
         (l, idx) =>
-          `Candidate ${idx + 1}: ${(l.pvSan || []).slice(0, 6).join(' ')} (eval: ${
+          `Line ${idx + 1}: ${(l.pvSan || []).slice(0, 8).join(' ')} (eval: ${
             l.mateIn !== null ? `M${l.mateIn}` : `${((l.scoreCp ?? 0) / 100).toFixed(2)}`
           })`
       )
       .join('\n');
-    const motifsText = (Array.isArray(body.tacticalMotifs) ? body.tacticalMotifs : [])
-      .slice(0, 6)
+    const motifsText = tactics
       .map((m) => `${String(m.type).slice(0, 40)}: ${String(m.description).slice(0, 160)}`)
       .join('; ');
-    const oppThreatText = Array.isArray(body.opponentReplyLine) && body.opponentReplyLine.length > 0
-      ? body.opponentReplyLine.slice(0, 5).join(' ')
-      : 'None specified';
-    const recurringText = Array.isArray(body.recurringMistakes) && body.recurringMistakes.length > 0
-      ? body.recurringMistakes.slice(0, 4).map((s) => String(s).slice(0, 80)).join(', ')
-      : 'None tracked yet';
-    const wdlText = body.wdlBefore
-      ? `Before WDL: ${(body.wdlBefore[0] / 10).toFixed(1)}%W / ${(body.wdlBefore[1] / 10).toFixed(1)}%D / ${(body.wdlBefore[2] / 10).toFixed(1)}%L`
-      : 'WDL unavailable';
+    const refutationText = refutationPv.length > 0 ? refutationPv.join(' ') : 'None provided';
 
-    const systemInstruction = `You are a Grandmaster Chess Coach inside Checkmate AI.
-Your job is to explain Stockfish 19 findings in clear human language tailored to a ${level} player.
-STRICT RULES:
-1. NEVER invent or hallucinate chess evaluations, classifications, or illegal moves. Treat Stockfish's evaluation, WDL, and lines as absolute truth.
-2. Every move and variation you cite MUST be strictly legal from the supplied FEN and grounded in the Stockfish lines or legal move list.
-3. For beginner: explain core principles clearly without jargon (king safety, hanging pieces, development, center control).
-4. For intermediate: explain tactical motifs, opponent threats, candidate move comparisons, and middlegame/endgame plans.
-5. For advanced: discuss concrete calculation variations, prophylaxis, positional imbalances, and endgame technique.`;
+    const systemInstruction = `You are a Grandmaster Chess Coach inside Checkmate AI explaining a position to a ${level} player.
+STRICT GROUNDING RULES:
+1. Rely EXCLUSIVELY on the Stockfish-proven facts provided in the prompt: Top 3 Lines, Refutation PV, Move Classification, and Detected Tactic.
+2. NEVER invent, guess, or mention ANY chess move or variation that does not appear verbatim inside the supplied Stockfish Top 3 Lines, Played Move, or Refutation PV.
+3. If explaining general board concepts without naming a Stockfish PV move, describe pieces and squares conceptually rather than writing new move notation.
+4. Tailor depth to ${level}: beginner (clear everyday language), intermediate (motifs and concrete lines), advanced (precise Stockfish PV comparisons).`;
 
     const userPrompt = `Position FEN (before move): ${body.fen}
-Game Phase: ${String(body.phase || 'middlegame').slice(0, 30)}
-Opening: ${String(body.openingName || 'Unknown').slice(0, 80)}
-Material Balance (White - Black pawns): ${Number(body.materialDiff ?? 0)}
-Played Move: ${String(body.playedSan || 'N/A').slice(0, 16)} (Classification: ${String(body.classification || 'Unknown').slice(0, 20)})
-Stockfish Best Move: ${String(body.bestMoveSan || 'N/A').slice(0, 16)}
-Evaluation Before (mover perspective): ${((Number(body.cpBefore) || 0) / 100).toFixed(2)} pawns (${wdlText})
-Evaluation After (mover perspective): ${((Number(body.cpAfter) || 0) / 100).toFixed(2)} pawns
-Centipawn Loss: ${Number(body.cpLoss) || 0}
-Opponent Top Reply After Move: ${oppThreatText}
-Detected Tactical Motifs: ${motifsText || 'None flagged'}
-Player's Recurring Weaknesses: ${recurringText}
-Stockfish Multi-PV Candidates:
+Played Move: ${String(body.playedSan || 'N/A').slice(0, 16)}
+Classification: ${String(body.classification || 'Unknown').slice(0, 20)}
+Centipawn Eval Before -> After: ${((Number(body.cpBefore) || 0) / 100).toFixed(2)} -> ${((Number(body.cpAfter) || 0) / 100).toFixed(2)} (CP Loss: ${Number(body.cpLoss) || 0})
+Detected Tactic: ${motifsText || 'None detected'}
+Stockfish Refutation PV (after played move): ${refutationText}
+Stockfish Top 3 Lines (before move):
 ${linesText || 'No PV lines provided'}
-Legal Moves in FEN: ${legalMovesList}
-${safeQuestion ? `\nPlayer's Specific Question: "${safeQuestion}"` : '\nProvide a thorough coaching explanation covering threats, positional plan, and candidate moves.'}`;
+${safeQuestion ? `\nPlayer's Specific Question: "${safeQuestion}"` : '\nExplain why the classification happened, the tactical idea, the refutation PV, and compare only the provided top 3 Stockfish lines.'}`;
 
     try {
       const response = await withTimeout(
@@ -414,11 +399,11 @@ ${safeQuestion ? `\nPlayer's Specific Question: "${safeQuestion}"` : '\nProvide 
                 tacticalIdea: { type: Type.STRING },
                 opponentThreats: {
                   type: Type.STRING,
-                  description: '1-2 sentences explaining the opponent threat or refutation grounded in Stockfish reply lines.',
+                  description: '1-2 sentences explaining the Stockfish refutation PV without inventing moves.',
                 },
                 positionalPlan: {
                   type: Type.STRING,
-                  description: '1-2 sentences outlining the strategic plan for this phase.',
+                  description: '1-2 sentences explaining the plan shown in the Stockfish top 3 lines.',
                 },
                 candidateComparisons: {
                   type: Type.ARRAY,
@@ -479,24 +464,36 @@ ${safeQuestion ? `\nPlayer's Specific Question: "${safeQuestion}"` : '\nProvide 
         recommendedMovesSan?: string[];
       };
 
-      const validatedMoves = validateMentionedMoves(body.fen, parsed.recommendedMovesSan || []);
-      const legalSet = new Set(chess.moves());
+      const legalBeforeSet = new Set(chess.moves());
+      const validatedMoves = validateMentionedMoves(body.fen, parsed.recommendedMovesSan || []).filter((m) =>
+        grounded.topLineFirstMoves.has(normalizeSanToken(m)) || grounded.normalizedSans.has(normalizeSanToken(m))
+      );
 
       const validatedCandidates = (parsed.candidateComparisons || [])
-        .filter((c) => c && typeof c.moveSan === 'string' && legalSet.has(c.moveSan.trim()))
+        .filter((c) => {
+          if (!c || typeof c.moveSan !== 'string') return false;
+          const cleaned = c.moveSan.trim();
+          const norm = normalizeSanToken(cleaned);
+          return legalBeforeSet.has(cleaned) && grounded.topLineFirstMoves.has(norm);
+        })
         .slice(0, 3)
         .map((c) => ({
           moveSan: c.moveSan.trim(),
           evalLabel: String(c.evalLabel || '').slice(0, 20),
-          summary: String(c.summary || '').slice(0, 200),
+          summary: filterInventedMovesFromProse(String(c.summary || '').slice(0, 200), grounded),
         }));
 
       const validatedVariations = (parsed.variations || [])
         .slice(0, 3)
         .map((v) => {
-          const check = validateVariationLine(body.fen!, v.movesSan || []);
+          const check = validateVariationAgainstStockfish({
+            fen: body.fen!,
+            fenAfter: body.fenAfter,
+            rawMovesSan: v.movesSan || [],
+            grounded,
+          });
           return {
-            label: String(v.label || 'Engine Line').slice(0, 60),
+            label: filterInventedMovesFromProse(String(v.label || 'Stockfish Line').slice(0, 60), grounded),
             movesSan: check.movesSan,
             movesUci: check.movesUci,
           };
@@ -504,14 +501,17 @@ ${safeQuestion ? `\nPlayer's Specific Question: "${safeQuestion}"` : '\nProvide 
         .filter((v) => v.movesUci.length > 0);
 
       res.json({
-        headline: parsed.headline || `${body.playedSan} (${body.classification})`,
-        explanation: parsed.explanation || 'Analysis complete.',
-        tacticalIdea: parsed.tacticalIdea || '',
-        opponentThreats: parsed.opponentThreats || '',
-        positionalPlan: parsed.positionalPlan || '',
+        headline: filterInventedMovesFromProse(
+          parsed.headline || `${body.playedSan} (${body.classification})`,
+          grounded
+        ),
+        explanation: filterInventedMovesFromProse(parsed.explanation || 'Analysis complete.', grounded),
+        tacticalIdea: filterInventedMovesFromProse(parsed.tacticalIdea || '', grounded),
+        opponentThreats: filterInventedMovesFromProse(parsed.opponentThreats || '', grounded),
+        positionalPlan: filterInventedMovesFromProse(parsed.positionalPlan || '', grounded),
         candidateComparisons: validatedCandidates,
         validatedVariations,
-        suggestedFocus: parsed.suggestedFocus || '',
+        suggestedFocus: filterInventedMovesFromProse(parsed.suggestedFocus || '', grounded),
         validatedMoves,
         source: 'gemini',
       });
@@ -612,6 +612,21 @@ Worst Opening: ${stats.worstOpening ? `${stats.worstOpening.eco} ${stats.worstOp
       };
 
       const allowedCats = new Set(['Tactics', 'Opening', 'Endgame', 'Calculation']);
+      const allowedThemes = new Set([
+        'hangingPiece',
+        'fork',
+        'pin',
+        'skewer',
+        'discoveredAttack',
+        'backRankMate',
+        'mateIn1',
+        'mateIn2',
+        'sacrifice',
+        'deflection',
+        'endgame',
+        'opening',
+        'short',
+      ]);
       res.json({
         id: `plan_${Date.now()}`,
         generatedAt: Date.now(),
@@ -626,6 +641,10 @@ Worst Opening: ${stats.worstOpening ? `${stats.worstOpening.eco} ${stats.worstOp
           description: t.description,
           targetCount: Math.max(1, Math.min(20, t.targetCount || 3)),
           completed: false,
+          puzzleTheme: allowedThemes.has((t as { puzzleTheme?: string }).puzzleTheme || '')
+            ? (t as { puzzleTheme?: string }).puzzleTheme
+            : undefined,
+          progressCount: 0,
         })),
       });
     } catch (err) {
